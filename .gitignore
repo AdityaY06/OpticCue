@@ -1,0 +1,6 @@
+build/
+dist_staging/
+*.dmg
+*.xcodeproj/
+.DS_Store
+icon_1024.png
