@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OpticCue — Native macOS Vision Overlay by SinOfGreed</title>
+  <script defer src="https://cloud.umami.is/script.js" data-website-id="PASTE_YOUR_WEBSITE_ID_HERE"></script>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif;
+      background: #0b0e11; color: #f3f4f6;
+      min-height: 100vh; display: flex; align-items: center; justify-content: center;
+      padding: 32px 20px; line-height: 1.6;
+    }
+    .card {
+      max-width: 720px; width: 100%; background: #131820;
+      border: 1px solid #232b36; border-radius: 20px; padding: 40px 36px;
+      box-shadow: 0 24px 60px rgba(0,0,0,0.45);
+    }
+    .badge-row { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 20px; }
+    .pill {
+      font-size: 12px; font-weight: 600; padding: 5px 12px; border-radius: 999px;
+      background: rgba(16, 185, 129, 0.14); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.35);
+    }
+    .pill.muted { background: #1b222c; color: #9ca3af; border-color: #2c3543; }
+    h1 { font-size: 38px; letter-spacing: -0.02em; margin-bottom: 12px; }
+    .sub { color: #9ca3af; font-size: 16px; margin-bottom: 28px; }
+    .actions { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 24px; }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center;
+      padding: 13px 22px; border-radius: 12px; font-weight: 600; font-size: 15px;
+      text-decoration: none; cursor: pointer; border: none; transition: 0.15s ease;
+    }
+    .btn-primary { background: #10b981; color: #052e1e; }
+    .btn-primary:hover { background: #34d399; }
+    .btn-secondary { background: #1e2631; color: #e5e7eb; border: 1px solid #303a48; }
+    .btn-secondary:hover { background: #273140; }
+    .code-box {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      background: #0b0e11; border: 1px solid #232b36; border-radius: 12px;
+      padding: 14px 16px; margin-bottom: 18px; overflow-x: auto;
+    }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13.5px; color: #34d399; white-space: nowrap; }
+    .copy-btn {
+      background: #1e2631; color: #e5e7eb; border: 1px solid #303a48;
+      border-radius: 8px; padding: 6px 12px; font-size: 12.5px; font-weight: 600; cursor: pointer;
+    }
+    .note { font-size: 13px; color: #9ca3af; margin-bottom: 28px; }
+    .note code { font-size: 12.5px; color: #e5e7eb; }
+    footer {
+      border-top: 1px solid #232b36; padding-top: 20px;
+      display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+      font-size: 13.5px; color: #9ca3af;
+    }
+    footer a { color: #34d399; text-decoration: none; }
+    footer a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="badge-row">
+      <span class="pill">macOS 14+ Universal</span>
+      <span class="pill muted">v1.0.0</span>
+      <span class="pill muted" id="dl-count">Downloads: …</span>
+    </div>
+
+    <h1>OpticCue</h1>
+    <p class="sub">
+      A native macOS menu-bar vision overlay built with Swift 6, ScreenCaptureKit, and Apple Vision OCR.
+      Frame any window, press one hotkey, and highlight answers directly on screen.
+    </p>
+
+    <div class="actions">
+      <a class="btn btn-primary"
+         href="https://github.com/AdityaY06/OpticCue/releases/latest/download/OpticCue-1.0.0.dmg"
+         data-umami-event="download-dmg">
+        Download DMG (v1.0.0)
+      </a>
+      <a class="btn btn-secondary"
+         href="https://github.com/AdityaY06/OpticCue"
+         target="_blank" rel="noopener"
+         data-umami-event="view-github">
+        View on GitHub
+      </a>
+    </div>
+
+    <div class="code-box">
+      <code id="brew-cmd">brew install --cask AdityaY06/tap/opticcue</code>
+      <button class="copy-btn" id="copy-btn" data-umami-event="copy-brew">Copy</button>
+    </div>
+
+    <p class="note">
+      Using the manual <code>.dmg</code>? Drag <strong>OpticCue</strong> to Applications, then run
+      <code>xattr -cr /Applications/OpticCue.app</code> once in Terminal before opening.
+    </p>
+
+    <footer>
+      <span>Built by <strong>SinOfGreed</strong></span>
+      <span>
+        <a href="https://github.com/AdityaY06" target="_blank" rel="noopener">GitHub (@AdityaY06)</a>
+      </span>
+    </footer>
+  </main>
+
+  <script>
+    document.getElementById("copy-btn").addEventListener("click", async () => {
+      const cmd = document.getElementById("brew-cmd").textContent;
+      await navigator.clipboard.writeText(cmd);
+      const btn = document.getElementById("copy-btn");
+      btn.textContent = "Copied!";
+      setTimeout(() => (btn.textContent = "Copy"), 1800);
+    });
+
+    fetch("https://api.github.com/repos/AdityaY06/OpticCue/releases")
+      .then(r => r.json())
+      .then(releases => {
+        const total = releases.reduce((sum, rel) =>
+          sum + (rel.assets || []).reduce((a, asset) => a + (asset.download_count || 0), 0), 0);
+        document.getElementById("dl-count").textContent = `Downloads: ${total.toLocaleString()}`;
+      })
+      .catch(() => {
+        document.getElementById("dl-count").textContent = "Free & Open Source";
+      });
+  </script>
+</body>
+</html>
