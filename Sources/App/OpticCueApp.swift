@@ -544,11 +544,16 @@ final class AppCoordinator: ObservableObject {
                 return
             }
 
+            self.navController?.hideForArmedMode()
+
             if let navTargetForCalibration {
                 self.appState.statusMessage = "Calibrating NavFrame..."
                 self.appState.automationProgressText = "Calibrating NavFrame..."
                 do {
-                    let calibration = try await NavCalibrator.calibrate(target: navTargetForCalibration)
+                    let calibration = try await NavCalibrator.calibrate(
+                        target: navTargetForCalibration,
+                        totalQuestionsHint: self.appState.totalQuestionsOverride
+                    )
                     guard !Task.isCancelled else { return }
                     self.automationEngine.updateCalibration(calibration)
                 } catch is CancellationError {
@@ -723,7 +728,7 @@ final class AppCoordinator: ObservableObject {
         if let navController {
             return navController
         }
-        let controller = NavWindowController()
+        let controller = NavWindowController(appState: appState)
         self.navController = controller
         return controller
     }
@@ -1709,7 +1714,11 @@ final class OverlayWindowController {
 
 @MainActor
 final class NavWindowController {
-    private let panel = NavPanel()
+    private let panel: NavPanel
+
+    init(appState: AppState) {
+        self.panel = NavPanel(appState: appState)
+    }
 
     var isVisible: Bool {
         panel.isVisible

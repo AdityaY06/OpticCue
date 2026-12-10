@@ -1,11 +1,16 @@
 import AppKit
+import Combine
 import SwiftUI
 
 final class NavPanel: DraggableOverlayPanel {
     private static let frameDefaultsKey = "opticcue.navPanelFrame"
-    private static let minPanelSize = NSSize(width: 120, height: 48)
+    private static let minPanelSize = NSSize(width: 48, height: 40)
 
-    init(contentRect: NSRect? = nil) {
+    private weak var appState: AppState?
+    private var interactionCancellable: AnyCancellable?
+
+    init(appState: AppState? = nil, contentRect: NSRect? = nil) {
+        self.appState = appState
         let fallbackRect = contentRect ?? Self.defaultContentRect()
         super.init(
             frameDefaultsKey: Self.frameDefaultsKey,
@@ -35,12 +40,28 @@ final class NavPanel: DraggableOverlayPanel {
         let hostingView = OverlayHostingView(rootView: rootView)
         hostingView.sizingOptions = []
         self.contentView = hostingView
+
+        if let appState {
+            applyInteractionState(mode: appState.mode, isAutomationRunning: appState.isAutomationRunning)
+            interactionCancellable = Publishers.CombineLatest(
+                appState.$mode,
+                appState.$isAutomationRunning
+            )
+            .dropFirst()
+            .removeDuplicates { $0.0 == $1.0 && $0.1 == $1.1 }
+            .sink { [weak self] mode, isAutomationRunning in
+                self?.applyInteractionState(mode: mode, isAutomationRunning: isAutomationRunning)
+            }
+        } else {
+            allowsDragInteraction = false
+            ignoresMouseEvents = true
+        }
     }
 
     func showForSetup() {
-        resetDragSessions()
-        allowsDragInteraction = true
-        ignoresMouseEvents = false
+        let mode = appState?.mode ?? .setup
+        let isRunning = appState?.isAutomationRunning ?? false
+        applyInteractionState(mode: mode, isAutomationRunning: isRunning)
         orderFrontRegardless()
     }
 
@@ -52,6 +73,13 @@ final class NavPanel: DraggableOverlayPanel {
         allowsDragInteraction = false
         ignoresMouseEvents = true
         orderOut(nil)
+    }
+
+    private func applyInteractionState(mode: AppState.Mode, isAutomationRunning: Bool) {
+        resetDragSessions()
+        let allowSetupInteraction = (mode == .setup && !isAutomationRunning)
+        allowsDragInteraction = allowSetupInteraction
+        ignoresMouseEvents = !allowSetupInteraction
     }
 
     static func restoredOrDefaultContentRect() -> NSRect {

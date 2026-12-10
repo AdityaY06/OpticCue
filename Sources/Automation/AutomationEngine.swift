@@ -263,7 +263,11 @@ final class AutomationEngine: ObservableObject {
                     return
                 }
 
-                guard let nextPoint = calibration?.navCoords[currentQ + 1] ?? calibration?.nextButtonPoint else {
+                guard let resolvedNav = calibration?.resolveTarget(forNextQuestion: currentQ + 1) else {
+                    print(
+                        "[OpticCue][Auto] Advance \(progressLabel) -> Q\(currentQ + 1) ABORTED "
+                            + "| navMode=\(calibration?.navMode.rawValue ?? "none") | target=nil"
+                    )
                     appState.statusMessage = "\(progressLabel) answered (no Next target calibrated)"
                     onScheduleAnswerDismiss()
                     return
@@ -289,18 +293,35 @@ final class AutomationEngine: ObservableObject {
                     preClickCapture = try await ScreenCaptureService.capture(preTurnTarget)
                 }
                 let preClickHash = Self.computeDHash(of: preClickCapture.cgImage)
+                let preHashHex = String(format: "%016llx", preClickHash)
+
+                print(
+                    "[OpticCue][Auto] Advance \(progressLabel) -> Q\(currentQ + 1) "
+                        + "| navMode=\(resolvedNav.modeDescription) "
+                        + "| target=(\(String(format: "%.1f", resolvedNav.point.x)), \(String(format: "%.1f", resolvedNav.point.y))) "
+                        + "| preHash=0x\(preHashHex)"
+                )
 
                 appState.automationProgressText = "\(progressLabel) → Next..."
                 appState.statusMessage = "\(progressLabel): Advancing to Q\(currentQ + 1)..."
-                try await clickNavigationPoint(nextPoint)
+                try await clickNavigationPoint(resolvedNav.point)
 
-                let turned = try await waitForSmartPageTurn(
+                let turnResult = try await waitForSmartPageTurn(
                     preClickHash: preClickHash,
                     initialSequence: preClickSnapshot?.sequence,
                     liveFrameBuffer: liveFrameBuffer,
                     captureTargetProvider: captureTargetProvider
                 )
-                if !turned {
+                let postHashHex = String(format: "%016llx", turnResult.postHash)
+                print(
+                    "[OpticCue][Auto] PageTurn \(progressLabel) -> Q\(currentQ + 1) "
+                        + "| turned=\(turnResult.turned) "
+                        + "| preHash=0x\(preHashHex) "
+                        + "| postHash=0x\(postHashHex) "
+                        + "| dHashDelta=\(turnResult.delta) (threshold>\(Self.pageTurnHammingThreshold))"
+                )
+
+                if !turnResult.turned {
                     appState.statusMessage = "Auto mode stopped (page unchanged for 3s)"
                     onScheduleAnswerDismiss()
                     return
@@ -362,18 +383,14 @@ final class AutomationEngine: ObservableObject {
                 forNormalizedTopLeftRect: clamped,
                 insideQuartzRect: questionQuartzRect
             )
-            try await AccessibilityHelper.postLeftClick(at: point)
-            expectedCursorPoint = point
+            try await performSyntheticClick(at: point)
 
             if index + 1 < highlightRects.count {
                 try await Task.sleep(for: .milliseconds(45))
             }
         }
 
-        if let savedCursor {
-            AccessibilityHelper.restoreCursor(to: savedCursor)
-            expectedCursorPoint = savedCursor
-        }
+        try await restoreSyntheticCursor(to: savedCursor)
     }
 
     private func resolveInputFieldPoint(
@@ -408,8 +425,7 @@ final class AutomationEngine: ObservableObject {
         try checkManualMouseMove()
         let savedCursor = AccessibilityHelper.currentMouseLocationQuartz()
 
-        try await AccessibilityHelper.postLeftClick(at: fieldPoint)
-        expectedCursorPoint = fieldPoint
+        try await performSyntheticClick(at: fieldPoint)
         try await Task.sleep(for: .milliseconds(50))
         try Task.checkCancellation()
         try checkManualMouseMove()
@@ -451,34 +467,48 @@ final class AutomationEngine: ObservableObject {
             didRestore = true
         }
 
-        if let savedCursor {
-            AccessibilityHelper.restoreCursor(to: savedCursor)
-            expectedCursorPoint = savedCursor
-        }
+        try await restoreSyntheticCursor(to: savedCursor)
     }
 
     private func clickNavigationPoint(_ nextPoint: CGPoint) async throws {
         try checkManualMouseMove()
         let savedCursor = AccessibilityHelper.currentMouseLocationQuartz()
-        try await AccessibilityHelper.postLeftClick(at: nextPoint)
-        expectedCursorPoint = nextPoint
-        if let savedCursor {
-            AccessibilityHelper.restoreCursor(to: savedCursor)
-            expectedCursorPoint = savedCursor
-        }
+        try await performSyntheticClick(at: nextPoint)
+        try await restoreSyntheticCursor(to: savedCursor)
+    }
+
+    private func performSyntheticClick(at point: CGPoint) async throws {
+        // Update expectedCursorPoint BEFORE warping/clicking so the kill-switch never trips on our own movement.
+        expectedCursorPoint = point
+        try await AccessibilityHelper.postLeftClick(at: point)
+    }
+
+    private func restoreSyntheticCursor(to savedCursor: CGPoint?) async throws {
+        guard let savedCursor else { return }
+        expectedCursorPoint = savedCursor
+        AccessibilityHelper.restoreCursor(to: savedCursor)
+        try await Task.sleep(for: .milliseconds(15))
     }
 
     // MARK: - Smart Page-Turn Detection (8x8 dHash)
+
+    private struct PageTurnResult {
+        let turned: Bool
+        let postHash: UInt64
+        let delta: Int
+    }
 
     private func waitForSmartPageTurn(
         preClickHash: UInt64,
         initialSequence: UInt64?,
         liveFrameBuffer: LiveFrameBuffer?,
         captureTargetProvider: @escaping @MainActor () -> ScreenCaptureService.CaptureTarget?
-    ) async throws -> Bool {
+    ) async throws -> PageTurnResult {
         var lastPostHash: UInt64?
         var lastObservedSequence: UInt64? = initialSequence
         var identicalSince: ContinuousClock.Instant?
+        var latestPostHash: UInt64 = preClickHash
+        var latestDelta = 0
         let maxWaitDeadline = ContinuousClock.now + .seconds(12)
 
         while !Task.isCancelled {
@@ -499,23 +529,27 @@ final class AutomationEngine: ObservableObject {
                 }
             } else {
                 guard let target = captureTargetProvider() else {
-                    return false
+                    return PageTurnResult(turned: false, postHash: latestPostHash, delta: latestDelta)
                 }
                 let pollCapture = try await ScreenCaptureService.capture(target)
                 postHash = Self.computeDHash(of: pollCapture.cgImage)
             }
 
-            if Self.hammingDistance(preClickHash, postHash) > Self.pageTurnHammingThreshold {
+            let delta = Self.hammingDistance(preClickHash, postHash)
+            latestPostHash = postHash
+            latestDelta = delta
+
+            if delta > Self.pageTurnHammingThreshold {
                 try await Task.sleep(for: Self.pageTurnSettleDelay)
                 try Task.checkCancellation()
                 try checkManualMouseMove()
-                return true
+                return PageTurnResult(turned: true, postHash: postHash, delta: delta)
             }
 
             let now = ContinuousClock.now
             if let previous = lastPostHash, Self.hammingDistance(previous, postHash) == 0 {
                 if let since = identicalSince, now - since >= Self.identicalFrameStopDuration {
-                    return false
+                    return PageTurnResult(turned: false, postHash: latestPostHash, delta: latestDelta)
                 }
             } else {
                 lastPostHash = postHash
@@ -523,7 +557,7 @@ final class AutomationEngine: ObservableObject {
             }
 
             if now >= maxWaitDeadline {
-                return false
+                return PageTurnResult(turned: false, postHash: latestPostHash, delta: latestDelta)
             }
         }
         throw CancellationError()

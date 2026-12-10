@@ -202,49 +202,64 @@ struct NavFrameView: View {
     var onResizeEnded: () -> Void = {}
 
     var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 8)
-                .fill(OverlayStyle.navBlue.opacity(0.09))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .stroke(style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
-                        .foregroundStyle(OverlayStyle.navBlue)
-                )
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 1)
-                        .onChanged { _ in
-                            onMoveChanged()
-                        }
-                        .onEnded { _ in
-                            onMoveEnded()
-                        }
-                )
-        }
-        .overlay(alignment: .topLeading) {
-            Text("NavFrame (Numbers / Next)")
-                .font(.caption2.weight(.semibold))
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(Color.black.opacity(0.65), in: Capsule())
-                .foregroundStyle(OverlayStyle.navBlue)
-                .padding(6)
-        }
-        .overlay(alignment: .bottomTrailing) {
-            CornerResizeHandle(color: OverlayStyle.navBlue, label: "Resize NavFrame")
-                .padding(4)
-                .contentShape(Rectangle())
-                .highPriorityGesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { _ in
-                            onResizeChanged()
-                        }
-                        .onEnded { _ in
-                            onResizeEnded()
-                        }
-                )
+        GeometryReader { geometry in
+            ZStack {
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(OverlayStyle.navBlue.opacity(0.09))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+                            .foregroundStyle(OverlayStyle.navBlue)
+                    )
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 1)
+                            .onChanged { _ in
+                                onMoveChanged()
+                            }
+                            .onEnded { _ in
+                                onMoveEnded()
+                            }
+                    )
+            }
+            .overlay(alignment: .topLeading) {
+                Text(badgeLabel(forWidth: geometry.size.width))
+                    .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
+                    .padding(.horizontal, geometry.size.width <= 110 ? 5 : 7)
+                    .padding(.vertical, 3)
+                    .background(Color.black.opacity(0.65), in: Capsule())
+                    .foregroundStyle(OverlayStyle.navBlue)
+                    .padding(geometry.size.width <= 110 ? 4 : 6)
+                    .allowsHitTesting(false)
+            }
+            .overlay(alignment: .bottomTrailing) {
+                CornerResizeHandle(color: OverlayStyle.navBlue, label: "Resize NavFrame")
+                    .padding(4)
+                    .contentShape(Rectangle())
+                    .highPriorityGesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { _ in
+                                onResizeChanged()
+                            }
+                            .onEnded { _ in
+                                onResizeEnded()
+                            }
+                    )
+            }
+            .frame(width: geometry.size.width, height: geometry.size.height)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func badgeLabel(forWidth width: CGFloat) -> String {
+        if width < 72 {
+            return "Nav"
+        }
+        if width <= 150 {
+            return "Nav >"
+        }
+        return "NavFrame (Numbers / Next)"
     }
 }
 

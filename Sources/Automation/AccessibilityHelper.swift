@@ -46,6 +46,33 @@ enum AccessibilityHelper {
         )
     }
 
+    /// Converts a Vision normalized `[0, 1]` bounding box (bottom-left origin) into a top-left `[0, 1]` rect.
+    static func topLeftNormalizedRect(fromVisionNormalizedRect visionRect: CGRect) -> CGRect {
+        let minX = min(max(visionRect.minX, 0), 1)
+        let minY = min(max(visionRect.minY, 0), 1)
+        let maxX = min(max(visionRect.maxX, minX), 1)
+        let maxY = min(max(visionRect.maxY, minY), 1)
+        return CGRect(
+            x: minX,
+            y: min(max(1.0 - maxY, 0), 1),
+            width: maxX - minX,
+            height: maxY - minY
+        )
+    }
+
+    /// Maps a Vision normalized bounding box (bottom-left origin inside a crop) to Quartz CGEvent coordinates
+    /// using the exact same top-left normalized conversion helper used by QuestionFrame option clicks.
+    static func quartzScreenPoint(
+        forVisionNormalizedRect visionRect: CGRect,
+        insideQuartzRect containerRect: CGRect
+    ) -> CGPoint {
+        let topLeftRect = topLeftNormalizedRect(fromVisionNormalizedRect: visionRect)
+        return quartzScreenPoint(
+            forNormalizedTopLeftRect: topLeftRect,
+            insideQuartzRect: containerRect
+        )
+    }
+
     static func currentMouseLocationQuartz() -> CGPoint? {
         CGEvent(source: nil)?.location
     }
@@ -71,6 +98,9 @@ enum AccessibilityHelper {
     }
 
     static func postLeftClick(at point: CGPoint) async throws {
+        CGWarpMouseCursorPosition(point)
+        CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+
         let source = CGEventSource(stateID: .hidSystemState)
         if let move = CGEvent(
             mouseEventSource: source,
@@ -98,6 +128,8 @@ enum AccessibilityHelper {
         ) {
             up.post(tap: .cghidEventTap)
         }
+        // Allow WindowServer to process leftMouseUp at `point` before any cursor restore warps away.
+        try await Task.sleep(for: .milliseconds(20))
     }
 
     static func postKeyCombo(virtualKey: CGKeyCode, flags: CGEventFlags = []) async throws {
