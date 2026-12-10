@@ -2,6 +2,8 @@ import SwiftUI
 
 private enum OverlayStyle {
     static let emeraldGreen = Color(red: 0.08, green: 0.88, blue: 0.48)
+    static let navBlue = Color(red: 0.22, green: 0.56, blue: 0.98)
+    static let warningAmber = Color(red: 0.98, green: 0.68, blue: 0.12)
     static let errorRed = Color(red: 0.84, green: 0.18, blue: 0.20)
     static let maxAllowedHighlightArea: CGFloat = 0.70
 }
@@ -31,11 +33,11 @@ struct OverlayView: View {
     private var setupLayer: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 8)
-                .fill(Color.cyan.opacity(0.08))
+                .fill(OverlayStyle.emeraldGreen.opacity(0.08))
                 .overlay(
                     RoundedRectangle(cornerRadius: 8)
                         .stroke(style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
-                        .foregroundStyle(.cyan)
+                        .foregroundStyle(OverlayStyle.emeraldGreen)
                 )
                 .contentShape(Rectangle())
                 .gesture(
@@ -48,17 +50,27 @@ struct OverlayView: View {
                         }
                 )
         }
+        .overlay(alignment: .topLeading) {
+            Text("QuestionFrame")
+                .font(.caption2.weight(.semibold))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(Color.black.opacity(0.65), in: Capsule())
+                .foregroundStyle(OverlayStyle.emeraldGreen)
+                .padding(8)
+        }
         .overlay(alignment: .topTrailing) {
             Button(action: onStartArmed) {
                 Label("Start", systemImage: "play.fill")
                     .font(.caption.weight(.semibold))
             }
             .buttonStyle(.borderedProminent)
+            .tint(OverlayStyle.emeraldGreen)
             .controlSize(.small)
             .padding(8)
         }
         .overlay(alignment: .bottomTrailing) {
-            CornerResizeHandle()
+            CornerResizeHandle(color: OverlayStyle.emeraldGreen, label: "Resize QuestionFrame")
                 .padding(4)
                 .contentShape(Rectangle())
                 .highPriorityGesture(
@@ -79,6 +91,17 @@ struct OverlayView: View {
         return ZStack(alignment: .bottomTrailing) {
             Color.clear
 
+            if appState.lowConfidenceFlashActive {
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(OverlayStyle.warningAmber.opacity(0.08))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(OverlayStyle.warningAmber, lineWidth: 3)
+                    )
+                    .shadow(color: OverlayStyle.warningAmber.opacity(0.65), radius: 8)
+                    .transition(.opacity)
+            }
+
             ForEach(validBoxes) { box in
                 HighlightBoxView(rect: box.rect)
             }
@@ -93,7 +116,7 @@ struct OverlayView: View {
     @ViewBuilder
     private var statusPill: some View {
         if appState.isLoading {
-            PulsingDotView(statusText: appState.isRetrying ? appState.statusMessage : nil)
+            PulsingDotView(statusText: appState.isRetrying ? appState.statusMessage : appState.automationProgressText)
                 .transition(.opacity)
         } else if let errorText = appState.errorBadgeText, !errorText.isEmpty {
             Text(errorText)
@@ -110,6 +133,7 @@ struct OverlayView: View {
                 .shadow(color: .black.opacity(0.4), radius: 4, x: 0, y: 1)
                 .transition(.opacity)
         } else if let badge = appState.answerBadgeText, !badge.isEmpty {
+            let tint = appState.lowConfidenceFlashActive ? OverlayStyle.warningAmber : OverlayStyle.emeraldGreen
             Text(badge)
                 .font(.system(.caption, design: .rounded).weight(.bold))
                 .lineLimit(1)
@@ -118,10 +142,13 @@ struct OverlayView: View {
                 .background(Color.black.opacity(0.76), in: Capsule())
                 .overlay(
                     Capsule()
-                        .stroke(OverlayStyle.emeraldGreen.opacity(0.65), lineWidth: 1)
+                        .stroke(tint.opacity(0.65), lineWidth: 1)
                 )
-                .foregroundStyle(OverlayStyle.emeraldGreen)
+                .foregroundStyle(tint)
                 .shadow(color: .black.opacity(0.4), radius: 4, x: 0, y: 1)
+                .transition(.opacity)
+        } else if let progress = appState.automationProgressText, !progress.isEmpty, appState.isAutomationRunning {
+            PulsingDotView(statusText: progress)
                 .transition(.opacity)
         }
     }
@@ -165,6 +192,59 @@ struct OverlayView: View {
             width: clamped.width * size.width,
             height: clamped.height * size.height
         )
+    }
+}
+
+struct NavFrameView: View {
+    var onMoveChanged: () -> Void = {}
+    var onMoveEnded: () -> Void = {}
+    var onResizeChanged: () -> Void = {}
+    var onResizeEnded: () -> Void = {}
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 8)
+                .fill(OverlayStyle.navBlue.opacity(0.09))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+                        .foregroundStyle(OverlayStyle.navBlue)
+                )
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 1)
+                        .onChanged { _ in
+                            onMoveChanged()
+                        }
+                        .onEnded { _ in
+                            onMoveEnded()
+                        }
+                )
+        }
+        .overlay(alignment: .topLeading) {
+            Text("NavFrame (Numbers / Next)")
+                .font(.caption2.weight(.semibold))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(Color.black.opacity(0.65), in: Capsule())
+                .foregroundStyle(OverlayStyle.navBlue)
+                .padding(6)
+        }
+        .overlay(alignment: .bottomTrailing) {
+            CornerResizeHandle(color: OverlayStyle.navBlue, label: "Resize NavFrame")
+                .padding(4)
+                .contentShape(Rectangle())
+                .highPriorityGesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { _ in
+                            onResizeChanged()
+                        }
+                        .onEnded { _ in
+                            onResizeEnded()
+                        }
+                )
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -234,14 +314,17 @@ private struct PulsingDotView: View {
     }
 }
 
-private struct CornerResizeHandle: View {
+struct CornerResizeHandle: View {
+    var color: Color = OverlayStyle.emeraldGreen
+    var label: String = "Resize overlay frame"
+
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
             Color.clear
                 .frame(width: 24, height: 24)
 
             ResizeGripShape()
-                .stroke(Color.cyan, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                .stroke(color, style: StrokeStyle(lineWidth: 2, lineCap: .round))
                 .frame(width: 14, height: 14)
                 .padding(4)
                 .background(
@@ -249,7 +332,7 @@ private struct CornerResizeHandle: View {
                         .fill(Color.black.opacity(0.45))
                 )
         }
-        .accessibilityLabel("Resize overlay frame")
+        .accessibilityLabel(label)
     }
 }
 

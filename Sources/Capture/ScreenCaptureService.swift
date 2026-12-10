@@ -137,7 +137,15 @@ enum ScreenCaptureService {
         try await capture(CaptureTarget(panel: panel)).cgImage
     }
 
-    static func capture(_ target: CaptureTarget) async throws -> CapturedImage {
+    struct StreamSetup: @unchecked Sendable {
+        let filter: SCContentFilter
+        let configuration: SCStreamConfiguration
+        let screenRect: CGRect
+        let displayLocalRect: CGRect
+        let scaleFactor: CGFloat
+    }
+
+    static func resolveStreamSetup(for target: CaptureTarget) async throws -> StreamSetup {
         guard target.screenRect.width >= 2, target.screenRect.height >= 2 else {
             throw CaptureError.invalidCaptureRect
         }
@@ -218,11 +226,23 @@ enum ScreenCaptureService {
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.captureResolution = .best
 
+        return StreamSetup(
+            filter: filter,
+            configuration: config,
+            screenRect: capturedScreenRect,
+            displayLocalRect: sourceRect,
+            scaleFactor: scaleFactor
+        )
+    }
+
+    static func capture(_ target: CaptureTarget) async throws -> CapturedImage {
+        let setup = try await resolveStreamSetup(for: target)
+
         let image: CGImage
         do {
             image = try await SCScreenshotManager.captureImage(
-                contentFilter: filter,
-                configuration: config
+                contentFilter: setup.filter,
+                configuration: setup.configuration
             )
         } catch {
             throw mapCaptureError(error)
@@ -230,10 +250,10 @@ enum ScreenCaptureService {
 
         return CapturedImage(
             cgImage: image,
-            screenRect: capturedScreenRect,
-            displayLocalRect: sourceRect,
+            screenRect: setup.screenRect,
+            displayLocalRect: setup.displayLocalRect,
             pixelSize: CGSize(width: image.width, height: image.height),
-            scaleFactor: scaleFactor,
+            scaleFactor: setup.scaleFactor,
             capturedAt: Date()
         )
     }

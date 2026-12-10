@@ -18,8 +18,8 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         PRODUCT_NAME: OpticCue
         PRODUCT_BUNDLE_IDENTIFIER: com.sinofgreed.opticcue
-        MARKETING_VERSION: "1.0.0"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "2.0.0"
+        CURRENT_PROJECT_VERSION: "2"
         SWIFT_VERSION: "6.0"
         ENABLE_HARDENED_RUNTIME: YES
         ARCHS: "arm64 x86_64"

@@ -2,23 +2,99 @@ import CryptoKit
 import Darwin
 import Foundation
 
-enum KeychainStore {
-    enum StoreError: LocalizedError {
+enum SecureFileIO {
+    enum StorageError: LocalizedError {
         case directoryUnavailable
-        case encodingFailed
-        case encryptionFailed
         case fileWriteFailed(Int32)
 
         var errorDescription: String? {
             switch self {
             case .directoryUnavailable:
                 return "Unable to locate Application Support directory"
+            case .fileWriteFailed(let code):
+                return "Failed to write secure file (\(String(cString: strerror(code))))"
+            }
+        }
+    }
+
+    static func appSupportDirectory(createIfNeeded: Bool) throws -> URL {
+        guard let appSupport = FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask
+        ).first else {
+            throw StorageError.directoryUnavailable
+        }
+
+        let directory = appSupport.appendingPathComponent("OpticCue", isDirectory: true)
+        if createIfNeeded {
+            try FileManager.default.createDirectory(
+                at: directory,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: NSNumber(value: Int(0o700))]
+            )
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: NSNumber(value: Int(0o700))],
+                ofItemAtPath: directory.path
+            )
+        }
+        return directory
+    }
+
+    static func writeAtomic0600(_ data: Data, to url: URL) throws {
+        let directory = url.deletingLastPathComponent()
+        let tempURL = directory.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp", isDirectory: false)
+        let mode: mode_t = S_IRUSR | S_IWUSR // 0600
+
+        let fd = open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL, mode)
+        guard fd >= 0 else {
+            throw StorageError.fileWriteFailed(errno)
+        }
+
+        var writeSucceeded = false
+        defer {
+            close(fd)
+            if !writeSucceeded {
+                unlink(tempURL.path)
+            }
+        }
+
+        try data.withUnsafeBytes { buffer in
+            guard let baseAddress = buffer.baseAddress else { return }
+            var remaining = buffer.count
+            var offset = 0
+            while remaining > 0 {
+                let written = Darwin.write(fd, baseAddress.advanced(by: offset), remaining)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    throw StorageError.fileWriteFailed(errno)
+                }
+                offset += written
+                remaining -= written
+            }
+        }
+
+        if fchmod(fd, mode) != 0 {
+            throw StorageError.fileWriteFailed(errno)
+        }
+
+        if rename(tempURL.path, url.path) != 0 {
+            throw StorageError.fileWriteFailed(errno)
+        }
+        writeSucceeded = true
+    }
+}
+
+enum KeychainStore {
+    enum StoreError: LocalizedError {
+        case encodingFailed
+        case encryptionFailed
+
+        var errorDescription: String? {
+            switch self {
             case .encodingFailed:
                 return "Failed to encode credentials payload"
             case .encryptionFailed:
                 return "Failed to encrypt API key"
-            case .fileWriteFailed(let code):
-                return "Failed to write credentials file (\(String(cString: strerror(code))))"
             }
         }
     }
@@ -51,7 +127,10 @@ enum KeychainStore {
         }
 
         store.entries[account] = combined.base64EncodedString()
-        try writeStore(store, to: fileURL)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(store)
+        try SecureFileIO.writeAtomic0600(data, to: fileURL)
     }
 
     static func read(account: String) -> String? {
@@ -88,31 +167,17 @@ enum KeychainStore {
         }
 
         store.entries.removeValue(forKey: account)
-        try? writeStore(store, to: fileURL)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(store) {
+            try? SecureFileIO.writeAtomic0600(data, to: fileURL)
+        }
     }
 
     // MARK: - Helpers
 
     private static func credentialsFileURL(createDirectoryIfNeeded: Bool) throws -> URL {
-        guard let appSupport = FileManager.default.urls(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask
-        ).first else {
-            throw StoreError.directoryUnavailable
-        }
-
-        let directory = appSupport.appendingPathComponent("OpticCue", isDirectory: true)
-        if createDirectoryIfNeeded {
-            try FileManager.default.createDirectory(
-                at: directory,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: NSNumber(value: Int(0o700))]
-            )
-            try? FileManager.default.setAttributes(
-                [.posixPermissions: NSNumber(value: Int(0o700))],
-                ofItemAtPath: directory.path
-            )
-        }
+        let directory = try SecureFileIO.appSupportDirectory(createIfNeeded: createDirectoryIfNeeded)
         return directory.appendingPathComponent("credentials.json", isDirectory: false)
     }
 
@@ -128,53 +193,6 @@ enum KeychainStore {
     private static func loadStore(from url: URL) -> StoredCredentialsFile? {
         guard let data = try? Data(contentsOf: url) else { return nil }
         return try? JSONDecoder().decode(StoredCredentialsFile.self, from: data)
-    }
-
-    private static func writeStore(_ store: StoredCredentialsFile, to url: URL) throws {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(store)
-
-        let directory = url.deletingLastPathComponent()
-        let tempURL = directory.appendingPathComponent("credentials.\(UUID().uuidString).tmp", isDirectory: false)
-        let mode: mode_t = S_IRUSR | S_IWUSR // 0600
-
-        let fd = open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL, mode)
-        guard fd >= 0 else {
-            throw StoreError.fileWriteFailed(errno)
-        }
-
-        var writeSucceeded = false
-        defer {
-            close(fd)
-            if !writeSucceeded {
-                unlink(tempURL.path)
-            }
-        }
-
-        try data.withUnsafeBytes { buffer in
-            guard let baseAddress = buffer.baseAddress else { return }
-            var remaining = buffer.count
-            var offset = 0
-            while remaining > 0 {
-                let written = Darwin.write(fd, baseAddress.advanced(by: offset), remaining)
-                if written < 0 {
-                    if errno == EINTR { continue }
-                    throw StoreError.fileWriteFailed(errno)
-                }
-                offset += written
-                remaining -= written
-            }
-        }
-
-        if fchmod(fd, mode) != 0 {
-            throw StoreError.fileWriteFailed(errno)
-        }
-
-        if rename(tempURL.path, url.path) != 0 {
-            throw StoreError.fileWriteFailed(errno)
-        }
-        writeSucceeded = true
     }
 
     private static func deriveKey(salt: Data) -> SymmetricKey {

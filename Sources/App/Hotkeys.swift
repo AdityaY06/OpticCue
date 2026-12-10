@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import KeyboardShortcuts
 
@@ -10,21 +11,29 @@ extension KeyboardShortcuts.Name {
         "clearOverlay",
         initial: .init(.c, modifiers: [.command, .shift])
     )
+    static let stopAutomation = Self(
+        "stopAutomation",
+        initial: .init(.k, modifiers: [.command, .shift])
+    )
 }
 
 @MainActor
 final class HotkeyManager {
     private var listenerTasks: [Task<Void, Never>] = []
+    private var globalEscapeMonitor: Any?
+    private var localEscapeMonitor: Any?
 
     func start(
         onCaptureQuestion: @escaping @MainActor () -> Void,
-        onClearOverlay: @escaping @MainActor () -> Void
+        onClearOverlay: @escaping @MainActor () -> Void,
+        onStopAutomation: @escaping @MainActor () -> Void
     ) {
         stop()
 
         listenerTasks = [
             listen(for: .captureQuestion, action: onCaptureQuestion),
-            listen(for: .clearOverlay, action: onClearOverlay)
+            listen(for: .clearOverlay, action: onClearOverlay),
+            listen(for: .stopAutomation, action: onStopAutomation)
         ]
     }
 
@@ -33,6 +42,39 @@ final class HotkeyManager {
             task.cancel()
         }
         listenerTasks.removeAll()
+        removeEscapeKillSwitch()
+    }
+
+    func installEscapeKillSwitch(onEscape: @escaping @MainActor () -> Void) {
+        removeEscapeKillSwitch()
+
+        globalEscapeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { event in
+            guard event.keyCode == 53 else { return }
+            Task { @MainActor in
+                onEscape()
+            }
+        }
+
+        localEscapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            if event.keyCode == 53 {
+                Task { @MainActor in
+                    onEscape()
+                }
+                return nil
+            }
+            return event
+        }
+    }
+
+    func removeEscapeKillSwitch() {
+        if let globalEscapeMonitor {
+            NSEvent.removeMonitor(globalEscapeMonitor)
+            self.globalEscapeMonitor = nil
+        }
+        if let localEscapeMonitor {
+            NSEvent.removeMonitor(localEscapeMonitor)
+            self.localEscapeMonitor = nil
+        }
     }
 
     private func listen(
