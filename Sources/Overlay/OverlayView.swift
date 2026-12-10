@@ -1,6 +1,6 @@
 import SwiftUI
 
-private enum OverlayStyle {
+enum OverlayStyle {
     static let emeraldGreen = Color(red: 0.08, green: 0.88, blue: 0.48)
     static let navBlue = Color(red: 0.22, green: 0.56, blue: 0.98)
     static let warningAmber = Color(red: 0.98, green: 0.68, blue: 0.12)
@@ -10,11 +10,14 @@ private enum OverlayStyle {
 
 struct OverlayView: View {
     @ObservedObject var appState: AppState
-    var onStartArmed: () -> Void
     var onMoveChanged: () -> Void = {}
     var onMoveEnded: () -> Void = {}
     var onResizeChanged: () -> Void = {}
     var onResizeEnded: () -> Void = {}
+
+    private var isLowConfidence: Bool {
+        appState.lowConfidenceFlashActive || appState.lastConfidence < LLMRouter.lowConfidenceThreshold
+    }
 
     var body: some View {
         GeometryReader { geometry in
@@ -33,7 +36,7 @@ struct OverlayView: View {
     private var setupLayer: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 8)
-                .fill(OverlayStyle.emeraldGreen.opacity(0.08))
+                .fill(OverlayStyle.emeraldGreen.opacity(0.07))
                 .overlay(
                     RoundedRectangle(cornerRadius: 8)
                         .stroke(style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
@@ -49,25 +52,6 @@ struct OverlayView: View {
                             onMoveEnded()
                         }
                 )
-        }
-        .overlay(alignment: .topLeading) {
-            Text("QuestionFrame")
-                .font(.caption2.weight(.semibold))
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(Color.black.opacity(0.65), in: Capsule())
-                .foregroundStyle(OverlayStyle.emeraldGreen)
-                .padding(8)
-        }
-        .overlay(alignment: .topTrailing) {
-            Button(action: onStartArmed) {
-                Label("Start", systemImage: "play.fill")
-                    .font(.caption.weight(.semibold))
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(OverlayStyle.emeraldGreen)
-            .controlSize(.small)
-            .padding(8)
         }
         .overlay(alignment: .bottomTrailing) {
             CornerResizeHandle(color: OverlayStyle.emeraldGreen, label: "Resize QuestionFrame")
@@ -87,23 +71,24 @@ struct OverlayView: View {
 
     private func armedLayer(in size: CGSize) -> some View {
         let validBoxes = projectedHighlights(in: size)
+        let highlightColor = isLowConfidence ? OverlayStyle.warningAmber : OverlayStyle.emeraldGreen
 
         return ZStack(alignment: .bottomTrailing) {
             Color.clear
 
-            if appState.lowConfidenceFlashActive {
+            if isLowConfidence && !validBoxes.isEmpty {
                 RoundedRectangle(cornerRadius: 8)
-                    .fill(OverlayStyle.warningAmber.opacity(0.08))
+                    .fill(OverlayStyle.warningAmber.opacity(0.06))
                     .overlay(
                         RoundedRectangle(cornerRadius: 8)
-                            .stroke(OverlayStyle.warningAmber, lineWidth: 3)
+                            .stroke(OverlayStyle.warningAmber.opacity(0.85), lineWidth: 2.5)
                     )
-                    .shadow(color: OverlayStyle.warningAmber.opacity(0.65), radius: 8)
+                    .shadow(color: OverlayStyle.warningAmber.opacity(0.55), radius: 8)
                     .transition(.opacity)
             }
 
             ForEach(validBoxes) { box in
-                HighlightBoxView(rect: box.rect)
+                HighlightBoxView(rect: box.rect, tint: highlightColor)
             }
 
             statusPill
@@ -115,8 +100,8 @@ struct OverlayView: View {
 
     @ViewBuilder
     private var statusPill: some View {
-        if appState.isLoading {
-            PulsingDotView(statusText: appState.isRetrying ? appState.statusMessage : appState.automationProgressText)
+        if appState.isLoading && !appState.isAutomationRunning {
+            PulsingDotView(statusText: appState.isRetrying ? appState.statusMessage : nil)
                 .transition(.opacity)
         } else if let errorText = appState.errorBadgeText, !errorText.isEmpty {
             Text(errorText)
@@ -133,23 +118,39 @@ struct OverlayView: View {
                 .shadow(color: .black.opacity(0.4), radius: 4, x: 0, y: 1)
                 .transition(.opacity)
         } else if let badge = appState.answerBadgeText, !badge.isEmpty {
-            let tint = appState.lowConfidenceFlashActive ? OverlayStyle.warningAmber : OverlayStyle.emeraldGreen
-            Text(badge)
-                .font(.system(.caption, design: .rounded).weight(.bold))
-                .lineLimit(1)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Color.black.opacity(0.76), in: Capsule())
-                .overlay(
-                    Capsule()
-                        .stroke(tint.opacity(0.65), lineWidth: 1)
-                )
-                .foregroundStyle(tint)
-                .shadow(color: .black.opacity(0.4), radius: 4, x: 0, y: 1)
-                .transition(.opacity)
-        } else if let progress = appState.automationProgressText, !progress.isEmpty, appState.isAutomationRunning {
-            PulsingDotView(statusText: progress)
-                .transition(.opacity)
+            let tint = isLowConfidence ? OverlayStyle.warningAmber : OverlayStyle.emeraldGreen
+            VStack(alignment: .trailing, spacing: 4) {
+                if isLowConfidence, let reasoning = appState.lastReasoning, !reasoning.isEmpty {
+                    Text(reasoning)
+                        .font(.caption2.weight(.medium))
+                        .lineLimit(2)
+                        .multilineTextAlignment(.trailing)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .frame(maxWidth: 340, alignment: .trailing)
+                        .background(Color.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(OverlayStyle.warningAmber.opacity(0.65), lineWidth: 1)
+                        )
+                        .foregroundStyle(OverlayStyle.warningAmber)
+                        .shadow(color: .black.opacity(0.35), radius: 4, y: 1)
+                }
+
+                Text(badge)
+                    .font(.system(.caption, design: .rounded).weight(.bold))
+                    .lineLimit(1)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.black.opacity(0.78), in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .stroke(tint.opacity(0.65), lineWidth: 1)
+                    )
+                    .foregroundStyle(tint)
+                    .shadow(color: .black.opacity(0.4), radius: 4, x: 0, y: 1)
+            }
+            .transition(.scale(scale: 0.94).combined(with: .opacity))
         }
     }
 
@@ -195,7 +196,194 @@ struct OverlayView: View {
     }
 }
 
+/// Exterior header bar positioned ABOVE `QuestionFrame` so it never covers quiz headings (`QUESTION 1 OF 15`).
+struct QuestionHeaderChromeView: View {
+    var onStartArmed: () -> Void
+    var onMoveChanged: () -> Void = {}
+    var onMoveEnded: () -> Void = {}
+
+    var body: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 5) {
+                Image(systemName: "viewfinder")
+                    .font(.caption2.weight(.semibold))
+                Text("QuestionFrame")
+                    .font(.caption2.weight(.semibold))
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(.ultraThinMaterial, in: Capsule())
+            .background(Color.black.opacity(0.65), in: Capsule())
+            .overlay(
+                Capsule()
+                    .stroke(OverlayStyle.emeraldGreen.opacity(0.65), lineWidth: 1)
+            )
+            .foregroundStyle(OverlayStyle.emeraldGreen)
+            .shadow(color: .black.opacity(0.25), radius: 3, y: 1)
+            .contentShape(Capsule())
+            .gesture(
+                DragGesture(minimumDistance: 1)
+                    .onChanged { _ in onMoveChanged() }
+                    .onEnded { _ in onMoveEnded() }
+            )
+
+            Spacer(minLength: 4)
+
+            Button(action: onStartArmed) {
+                Label("Start", systemImage: "play.fill")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(OverlayStyle.emeraldGreen)
+            .controlSize(.small)
+            .shadow(color: .black.opacity(0.25), radius: 3, y: 1)
+        }
+        .padding(.horizontal, 2)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// Compact floating Run HUD pill with Pause / Resume, Step 1, Stop, Live Latency, Model badge, and Alert banner.
+struct RunHUDView: View {
+    @ObservedObject var appState: AppState
+    var onTogglePause: () -> Void
+    var onStepOnce: () -> Void
+    var onStopAutomation: () -> Void
+
+    private var progressSegment: String {
+        if let total = appState.activeTotalQuestions {
+            return "Q\(appState.activeQuestionNumber) / \(total)"
+        }
+        return "Q\(appState.activeQuestionNumber)"
+    }
+
+    private var statusDotColor: Color {
+        if appState.isAutomationPaused {
+            return OverlayStyle.warningAmber
+        }
+        return OverlayStyle.emeraldGreen
+    }
+
+    var body: some View {
+        VStack(alignment: .center, spacing: 4) {
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(statusDotColor)
+                    .frame(width: 8, height: 8)
+
+                Text(appState.assistanceMode.displayName)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+
+                Text("•")
+                    .foregroundStyle(.white.opacity(0.45))
+
+                Text(progressSegment)
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(statusDotColor)
+
+                Text("•")
+                    .foregroundStyle(.white.opacity(0.45))
+
+                Text(appState.activeModelDisplayName)
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.88))
+                    .lineLimit(1)
+
+                if let latencyMs = appState.lastLatencyMs {
+                    Text("\(latencyMs)ms")
+                        .font(.caption2.monospacedDigit().weight(.medium))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.white.opacity(0.12), in: Capsule())
+                        .foregroundStyle(.white.opacity(0.85))
+                }
+
+                if appState.isAutomationPaused {
+                    Button(action: onTogglePause) {
+                        Label("Resume", systemImage: "play.fill")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(OverlayStyle.emeraldGreen.opacity(0.92), in: Capsule())
+                            .foregroundStyle(.black)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button(action: onStepOnce) {
+                        Label("Step 1", systemImage: "forward.frame.fill")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.white.opacity(0.18), in: Capsule())
+                            .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Button(action: onTogglePause) {
+                        Label("Pause", systemImage: "pause.fill")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(OverlayStyle.warningAmber.opacity(0.90), in: Capsule())
+                            .foregroundStyle(.black)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Button(action: onStopAutomation) {
+                    Label("Stop / Esc", systemImage: "stop.fill")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(OverlayStyle.errorRed.opacity(0.92), in: Capsule())
+                        .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color.black.opacity(0.84), in: Capsule())
+            .overlay(
+                Capsule()
+                    .stroke(
+                        (appState.isAutomationPaused ? OverlayStyle.warningAmber : Color.white).opacity(0.28),
+                        lineWidth: 1
+                    )
+            )
+            .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
+
+            if let alertText = activeAlertBanner {
+                Text(alertText)
+                    .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 3)
+                    .background(Color.black.opacity(0.86), in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .stroke(OverlayStyle.warningAmber.opacity(0.65), lineWidth: 1)
+                    )
+                    .foregroundStyle(OverlayStyle.warningAmber)
+            }
+        }
+        .fixedSize()
+        .animation(.spring(response: 0.28, dampingFraction: 0.85), value: appState.isAutomationPaused)
+    }
+
+    private var activeAlertBanner: String? {
+        if appState.isAutomationPaused, let reason = appState.pausedReason, !reason.isEmpty {
+            return reason
+        }
+        if let failover = appState.lastFailoverNotice, !failover.isEmpty {
+            return failover
+        }
+        return nil
+    }
+}
+
 struct NavFrameView: View {
+    @ObservedObject var appState: AppState
     var onMoveChanged: () -> Void = {}
     var onMoveEnded: () -> Void = {}
     var onResizeChanged: () -> Void = {}
@@ -203,6 +391,8 @@ struct NavFrameView: View {
 
     var body: some View {
         GeometryReader { geometry in
+            let targets = appState.navPreviewPlan?.previewTargetDots() ?? []
+
             ZStack {
                 RoundedRectangle(cornerRadius: 8)
                     .fill(OverlayStyle.navBlue.opacity(0.09))
@@ -221,17 +411,22 @@ struct NavFrameView: View {
                                 onMoveEnded()
                             }
                     )
-            }
-            .overlay(alignment: .topLeading) {
-                Text(badgeLabel(forWidth: geometry.size.width))
-                    .font(.caption2.weight(.semibold))
-                    .lineLimit(1)
-                    .padding(.horizontal, geometry.size.width <= 110 ? 5 : 7)
-                    .padding(.vertical, 3)
-                    .background(Color.black.opacity(0.65), in: Capsule())
-                    .foregroundStyle(OverlayStyle.navBlue)
-                    .padding(geometry.size.width <= 110 ? 4 : 6)
-                    .allowsHitTesting(false)
+
+                // Live visual click-target preview dots / crosshair directly inside NavFrame
+                ForEach(targets) { target in
+                    let x = target.normalizedPoint.x * geometry.size.width
+                    let y = target.normalizedPoint.y * geometry.size.height
+
+                    if target.isCrosshair {
+                        NavCrosshairReticle()
+                            .position(x: x, y: y)
+                            .allowsHitTesting(false)
+                    } else {
+                        NavNumberTargetDot(label: target.label, compact: targets.count > 12)
+                            .position(x: x, y: y)
+                            .allowsHitTesting(false)
+                    }
+                }
             }
             .overlay(alignment: .bottomTrailing) {
                 CornerResizeHandle(color: OverlayStyle.navBlue, label: "Resize NavFrame")
@@ -251,15 +446,101 @@ struct NavFrameView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
+}
 
-    private func badgeLabel(forWidth width: CGFloat) -> String {
-        if width < 72 {
-            return "Nav"
+private struct NavNumberTargetDot: View {
+    let label: String
+    let compact: Bool
+
+    var body: some View {
+        let size: CGFloat = compact ? 13 : 15
+        Text(label)
+            .font(.system(size: compact ? 8 : 9, weight: .bold, design: .rounded))
+            .foregroundStyle(.black)
+            .frame(width: size, height: size)
+            .background(OverlayStyle.emeraldGreen.opacity(0.88), in: Circle())
+            .overlay(
+                Circle()
+                    .stroke(Color.white.opacity(0.9), lineWidth: 1)
+            )
+            .shadow(color: .black.opacity(0.45), radius: 2, y: 1)
+    }
+}
+
+private struct NavCrosshairReticle: View {
+    var body: some View {
+        ZStack {
+            Circle()
+                .stroke(OverlayStyle.emeraldGreen, lineWidth: 1.5)
+                .frame(width: 18, height: 18)
+                .background(OverlayStyle.emeraldGreen.opacity(0.22), in: Circle())
+
+            Path { path in
+                path.move(to: CGPoint(x: 11, y: 2))
+                path.addLine(to: CGPoint(x: 11, y: 20))
+                path.move(to: CGPoint(x: 2, y: 11))
+                path.addLine(to: CGPoint(x: 20, y: 11))
+            }
+            .stroke(OverlayStyle.emeraldGreen, lineWidth: 1.3)
+            .frame(width: 22, height: 22)
         }
-        if width <= 150 {
-            return "Nav >"
+        .shadow(color: .black.opacity(0.45), radius: 2, y: 1)
+    }
+}
+
+/// Exterior `NavFrame` title pill placed OUTSIDE the top border so it never overlaps pagination circles.
+struct NavHeaderPillView: View {
+    var onMoveChanged: () -> Void = {}
+    var onMoveEnded: () -> Void = {}
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "arrow.right.square")
+                .font(.caption2.weight(.semibold))
+            Text("NavFrame")
+                .font(.caption2.weight(.semibold))
         }
-        return "NavFrame (Numbers / Next)"
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(Color.black.opacity(0.75), in: Capsule())
+        .overlay(
+            Capsule()
+                .stroke(OverlayStyle.navBlue.opacity(0.75), lineWidth: 1)
+        )
+        .foregroundStyle(OverlayStyle.navBlue)
+        .shadow(color: .black.opacity(0.25), radius: 3, y: 1)
+        .fixedSize()
+        .contentShape(Capsule())
+        .gesture(
+            DragGesture(minimumDistance: 1)
+                .onChanged { _ in onMoveChanged() }
+                .onEnded { _ in onMoveEnded() }
+        )
+    }
+}
+
+/// Exterior real-time framing feedback badge placed OUTSIDE the bottom border of `NavFrame`.
+struct NavFeedbackBadgeView: View {
+    @ObservedObject var appState: AppState
+
+    private var tintColor: Color {
+        appState.navPreviewIsReady ? OverlayStyle.emeraldGreen : OverlayStyle.warningAmber
+    }
+
+    var body: some View {
+        Text(appState.navPreviewBadgeText)
+            .font(.caption2.weight(.semibold))
+            .lineLimit(1)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(Color.black.opacity(0.82), in: Capsule())
+            .overlay(
+                Capsule()
+                    .stroke(tintColor.opacity(0.7), lineWidth: 1)
+            )
+            .foregroundStyle(tintColor)
+            .shadow(color: .black.opacity(0.3), radius: 3, y: 1)
+            .fixedSize()
     }
 }
 
@@ -276,22 +557,23 @@ private struct ProjectedHighlight: Identifiable {
 
 private struct HighlightBoxView: View {
     let rect: CGRect
+    let tint: Color
     @State private var opacity: Double = 0
 
     var body: some View {
         RoundedRectangle(cornerRadius: 8)
-            .fill(OverlayStyle.emeraldGreen.opacity(0.16))
+            .fill(tint.opacity(0.16))
             .overlay(
                 RoundedRectangle(cornerRadius: 8)
-                    .stroke(OverlayStyle.emeraldGreen, lineWidth: 2)
+                    .stroke(tint, lineWidth: 2)
             )
-            .shadow(color: OverlayStyle.emeraldGreen.opacity(0.45), radius: 6, x: 0, y: 0)
+            .shadow(color: tint.opacity(0.45), radius: 6, x: 0, y: 0)
             .shadow(color: .black.opacity(0.35), radius: 3, x: 0, y: 1)
             .frame(width: rect.width, height: rect.height)
             .position(x: rect.midX, y: rect.midY)
             .opacity(opacity)
             .onAppear {
-                withAnimation(.easeOut(duration: 0.15)) {
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
                     opacity = 1
                 }
             }

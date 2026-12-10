@@ -8,11 +8,46 @@ final class AnswerCache: @unchecked Sendable {
         let solvedMode: LLMClient.SolvedQuestionMode
         let selectedOptions: [String]
         let selectedLineIDs: [Int]
+        let answerItems: [LLMClient.AnswerChoice]
         let fallbackHighlightRects: [CGRect]
         let inputText: String?
         let inputBoxRect: CGRect?
+        let reasoning: String?
+        let servedProviderName: String?
+        let servedModelName: String?
+        let questionSnippet: String?
         let confidence: Double
         let mode: LLMClient.ResolvedGroundingMode
+
+        init(
+            solvedMode: LLMClient.SolvedQuestionMode,
+            selectedOptions: [String],
+            selectedLineIDs: [Int],
+            answerItems: [LLMClient.AnswerChoice] = [],
+            fallbackHighlightRects: [CGRect],
+            inputText: String?,
+            inputBoxRect: CGRect?,
+            reasoning: String? = nil,
+            servedProviderName: String? = nil,
+            servedModelName: String? = nil,
+            questionSnippet: String? = nil,
+            confidence: Double,
+            mode: LLMClient.ResolvedGroundingMode
+        ) {
+            self.solvedMode = solvedMode
+            self.selectedOptions = selectedOptions
+            self.selectedLineIDs = selectedLineIDs
+            self.answerItems = answerItems
+            self.fallbackHighlightRects = fallbackHighlightRects
+            self.inputText = inputText
+            self.inputBoxRect = inputBoxRect
+            self.reasoning = reasoning
+            self.servedProviderName = servedProviderName
+            self.servedModelName = servedModelName
+            self.questionSnippet = questionSnippet
+            self.confidence = confidence
+            self.mode = mode
+        }
     }
 
     private struct Storage {
@@ -50,9 +85,12 @@ final class AnswerCache: @unchecked Sendable {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
-    static func questionHash(from lines: [OCRLine]) -> String? {
+    static func questionHash(from lines: [OCRLine], visualDHash: UInt64? = nil) -> String? {
         let normalized = normalizeOCRText(lines)
         guard !normalized.isEmpty else { return nil }
+        if let visualDHash {
+            return sha256Hex(for: "\(normalized)|dh:\(String(format: "%016llx", visualDHash))")
+        }
         return sha256Hex(for: normalized)
     }
 
@@ -94,6 +132,7 @@ final class AnswerCache: @unchecked Sendable {
     func resolveGroundingResult(
         forKey key: String,
         currentOCRLines: [OCRLine],
+        currentVisualRows: [OCRVisualRow] = [],
         fullRowHighlight: Bool
     ) -> LLMClient.GroundingResult? {
         guard let cached = get(forKey: key) else {
@@ -101,7 +140,16 @@ final class AnswerCache: @unchecked Sendable {
         }
 
         let rects: [CGRect]
-        if !currentOCRLines.isEmpty && !cached.selectedLineIDs.isEmpty {
+        let rows = currentVisualRows.isEmpty ? VisionOCRService.extractVisualRows(from: currentOCRLines) : currentVisualRows
+        if !cached.answerItems.isEmpty && !rows.isEmpty {
+            let grounded = LLMClient.groundAnswers(
+                cached.answerItems,
+                isMultiSelect: cached.solvedMode == .mcqMulti,
+                against: rows,
+                fullRowHighlight: fullRowHighlight
+            )
+            rects = grounded.rects.isEmpty ? cached.fallbackHighlightRects : grounded.rects
+        } else if !currentOCRLines.isEmpty && !cached.selectedLineIDs.isEmpty {
             let recomputed = LLMClient.buildTopLeftHighlightRects(
                 from: currentOCRLines,
                 selectedLineIDs: cached.selectedLineIDs,
@@ -119,6 +167,12 @@ final class AnswerCache: @unchecked Sendable {
             highlightRects: rects,
             inputText: cached.inputText,
             inputBoxRect: cached.inputBoxRect,
+            reasoning: cached.reasoning,
+            servedProviderName: cached.servedProviderName,
+            servedModelName: cached.servedModelName,
+            latencyMs: 0,
+            questionSnippet: cached.questionSnippet,
+            ocrNormalizedText: AnswerCache.normalizeOCRText(currentOCRLines),
             confidence: cached.confidence,
             mode: cached.mode
         )

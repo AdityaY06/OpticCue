@@ -18,11 +18,32 @@ enum LLMRouter {
         let assistanceMode: AppState.AssistanceMode
         let groundingMode: AppState.GroundingMode
         let fullRowHighlight: Bool
+        let enableLowConfidenceVerification: Bool
         let slots: [SlotCandidate]
+
+        init(
+            assistanceMode: AppState.AssistanceMode,
+            groundingMode: AppState.GroundingMode,
+            fullRowHighlight: Bool,
+            enableLowConfidenceVerification: Bool = false,
+            slots: [SlotCandidate]
+        ) {
+            self.assistanceMode = assistanceMode
+            self.groundingMode = groundingMode
+            self.fullRowHighlight = fullRowHighlight
+            self.enableLowConfidenceVerification = enableLowConfidenceVerification
+            self.slots = slots
+        }
 
         var maxTokens: Int {
             LLMRouter.maxTokens(for: assistanceMode)
         }
+    }
+
+    struct ConnectionTestResult: Sendable, Equatable {
+        let isSuccess: Bool
+        let latencyMs: Int?
+        let message: String
     }
 
     struct RawHTTPResponse: Sendable {
@@ -37,15 +58,25 @@ enum LLMRouter {
         let headers: [String: String]
     }
 
-    private struct UnifiedResponsePayload: Decodable {
+    struct UnifiedAnswerPayload: Decodable, Sendable {
+        let label: String?
+        let text: String?
+        let row_id: Int?
+        let box_2d: [Int]?
+    }
+
+    struct UnifiedResponsePayload: Decodable, Sendable {
+        let reasoning: String?
+        let answers: [UnifiedAnswerPayload]?
+        let is_multi_select: Bool?
+        let confidence: Double?
         let mode: String?
+        let input_text: String?
+        let input_box_2d: [Int]?
         let selected_options: [String]?
         let answer_text: String?
         let line_ids: [Int]?
         let boxes_2d: [[Int]]?
-        let input_text: String?
-        let input_box_2d: [Int]?
-        let confidence: Double?
     }
 
     private struct ParsedCompletion: Sendable {
@@ -56,65 +87,143 @@ enum LLMRouter {
     }
 
     private enum PreparedPromptInput: Sendable {
-        case localOCR(lines: [OCRLine], userPrompt: String, assistanceMode: AppState.AssistanceMode, ocrHash: String?)
-        case visionJPEG(jpegData: Data, userPrompt: String, assistanceMode: AppState.AssistanceMode, ocrLines: [OCRLine], ocrHash: String?)
+        case localOCR(
+            lines: [OCRLine],
+            rows: [OCRVisualRow],
+            userPrompt: String,
+            assistanceMode: AppState.AssistanceMode,
+            cacheKey: String?
+        )
+        case hybridVisionOCR(
+            jpegData: Data,
+            lines: [OCRLine],
+            rows: [OCRVisualRow],
+            userPrompt: String,
+            ocrFallbackPrompt: String,
+            assistanceMode: AppState.AssistanceMode,
+            cacheKey: String?
+        )
+        case visionBox(
+            jpegData: Data,
+            lines: [OCRLine],
+            rows: [OCRVisualRow],
+            userPrompt: String,
+            assistanceMode: AppState.AssistanceMode,
+            cacheKey: String?
+        )
 
         var assistanceMode: AppState.AssistanceMode {
             switch self {
-            case .localOCR(_, _, let mode, _), .visionJPEG(_, _, let mode, _, _):
+            case .localOCR(_, _, _, let mode, _),
+                 .hybridVisionOCR(_, _, _, _, _, let mode, _),
+                 .visionBox(_, _, _, _, let mode, _):
                 return mode
             }
         }
 
         var ocrLines: [OCRLine] {
             switch self {
-            case .localOCR(let lines, _, _, _):
-                return lines
-            case .visionJPEG(_, _, _, let lines, _):
+            case .localOCR(let lines, _, _, _, _),
+                 .hybridVisionOCR(_, let lines, _, _, _, _, _),
+                 .visionBox(_, let lines, _, _, _, _):
                 return lines
             }
         }
 
-        var ocrHash: String? {
+        var visualRows: [OCRVisualRow] {
             switch self {
-            case .localOCR(_, _, _, let hash), .visionJPEG(_, _, _, _, let hash):
-                return hash
+            case .localOCR(_, let rows, _, _, _),
+                 .hybridVisionOCR(_, _, let rows, _, _, _, _),
+                 .visionBox(_, _, let rows, _, _, _):
+                return rows
+            }
+        }
+
+        var cacheKey: String? {
+            switch self {
+            case .localOCR(_, _, _, _, let key),
+                 .hybridVisionOCR(_, _, _, _, _, _, let key),
+                 .visionBox(_, _, _, _, _, let key):
+                return key
+            }
+        }
+
+        var resolvedGroundingMode: LLMClient.ResolvedGroundingMode {
+            switch self {
+            case .localOCR:
+                return .localOCR
+            case .hybridVisionOCR:
+                return .hybridVisionOCR
+            case .visionBox:
+                return .visionBox
+            }
+        }
+
+        func withVerificationHint(_ hint: String) -> PreparedPromptInput {
+            switch self {
+            case .localOCR(let lines, let rows, let prompt, let mode, let key):
+                return .localOCR(lines: lines, rows: rows, userPrompt: prompt + "\n\n" + hint, assistanceMode: mode, cacheKey: key)
+            case .hybridVisionOCR(let jpeg, let lines, let rows, let prompt, let fallback, let mode, let key):
+                return .hybridVisionOCR(
+                    jpegData: jpeg,
+                    lines: lines,
+                    rows: rows,
+                    userPrompt: prompt + "\n\n" + hint,
+                    ocrFallbackPrompt: fallback + "\n\n" + hint,
+                    assistanceMode: mode,
+                    cacheKey: key
+                )
+            case .visionBox(let jpeg, let lines, let rows, let prompt, let mode, let key):
+                return .visionBox(jpegData: jpeg, lines: lines, rows: rows, userPrompt: prompt + "\n\n" + hint, assistanceMode: mode, cacheKey: key)
             }
         }
     }
 
-    /// Byte-identical system prompt enforced across every provider and call to trigger server prompt caching.
+    nonisolated static let requestTimeoutSeconds: TimeInterval = 12.0
+    nonisolated static let lowConfidenceThreshold: Double = 0.70
+
+    /// Byte-identical system prompt enforced across every provider and call for prompt caching.
     nonisolated static let canonicalSystemPrompt = """
-    You are OpticCue, a precise on-screen question solver and visual grounder.
-    Read the user prompt carefully. The user prompt specifies the requested mode (Highlighter, Auto-MCQ, Auto-Input, or AutoPilot) and provides either numbered OCR lines or an attached screenshot image.
-    Return ONLY valid JSON matching this schema:
+    You are OpticCue, a precise on-screen quiz and coding question solver.
+    You receive a crisp screenshot of the question area and/or numbered OCR rows extracted from it.
+    Inspect BOTH the visual screenshot (for code indentation, symbols, math notation, diagrams, tables, and option layout) AND the extracted OCR rows (for exact option text and row IDs).
+
+    Return ONLY valid JSON matching this schema (write "reasoning" FIRST before selecting "answers"):
     {
+      "reasoning": "Concise 1-2 sentence verification of the logic, code, or math before selecting.",
+      "answers": [
+        {"label": "B", "text": "Runtime error", "row_id": 3, "box_2d": [420, 80, 490, 920]}
+      ],
+      "is_multi_select": false,
       "mode": "mcq_single",
-      "selected_options": ["B"],
-      "line_ids": [4, 5],
-      "boxes_2d": [[ymin, xmin, ymax, xmax]],
       "input_text": null,
       "input_box_2d": null,
       "confidence": 0.95
     }
+
     Rules:
-    - Set "mode" to "mcq_single" (one answer choice), "mcq_multi" (select all that apply / multiple choices), or "text_input" (fill-in-the-blank / short-answer text input).
-    - For "mcq_single" / "mcq_multi": put winning option label(s) in "selected_options", set "input_text" and "input_box_2d" to null.
-    - For "text_input": put the exact answer string to type into "input_text" (and optionally into "selected_options"), and if a screenshot image is attached return [ymin, xmin, ymax, xmax] (0..1000 top-left) of the text field in "input_box_2d".
-    - When numbered OCR lines are provided: populate "line_ids" with all line IDs belonging to each selected option (or the input field/prompt line for text_input, else []) and set "boxes_2d" to [].
-    - When a screenshot image is provided: populate "boxes_2d" with 0..1000 top-left normalized [ymin, xmin, ymax, xmax] bounding boxes covering each selected option row/card (or [] for text_input) and set "line_ids" to [].
-    - Keep JSON compact with no markdown fences or commentary.
+    - Always compute and write "reasoning" first (1-2 crisp sentences verifying your solution).
+    - Single-select MCQ: set "is_multi_select": false, "mode": "mcq_single", and include 1 item in "answers".
+    - Multi-select MCQ ("Choose all that apply", "Select all", checkboxes): set "is_multi_select": true, "mode": "mcq_multi", and include EVERY correct choice in "answers".
+    - For each item in "answers": set "label" to the option letter/number (e.g. "A", "B", "1") or "" if unbadged, "text" to the exact option text from the screen, "row_id" to the matching [id] from OCR rows (or null), and "box_2d" to [ymin, xmin, ymax, xmax] (0..1000 top-left) when a screenshot is attached.
+    - For text-input / fill-in-the-blank ("text_input"): set "mode": "text_input", "is_multi_select": false, put the exact answer string to type in "input_text" (and in "answers": [{"label": "", "text": "<answer>"}]), and set "input_box_2d" to [ymin, xmin, ymax, xmax] (0..1000 top-left) if visible.
+    - Output raw JSON only, with no markdown fences or extra prose.
     """
 
-    nonisolated static let autoEscalationMinimumOCRCharacters = 15
+    nonisolated static let autoMinimumOCRCharactersForCache = 15
 
-    nonisolated static func maxTokens(for assistanceMode: AppState.AssistanceMode) -> Int {
+    nonisolated static func maxTokens(for assistanceMode: AppState.AssistanceMode, modelName: String = "") -> Int {
+        let base: Int
         switch assistanceMode {
         case .highlighter, .autoMCQ:
-            return 150
+            base = 768
         case .autoInput, .autoPilot:
-            return 350
+            base = 1536
         }
+        if modelName.lowercased().contains("pro") {
+            return max(base, 2048)
+        }
+        return base
     }
 
     nonisolated static func ocrCharacterCount(in lines: [OCRLine]) -> Int {
@@ -123,6 +232,131 @@ enum LLMRouter {
             .joined(separator: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .count
+    }
+
+    // MARK: - Live Connection Ping
+
+    static func testConnection(
+        provider: AppState.Provider,
+        baseURL: String,
+        modelName: String,
+        apiKey: String
+    ) async -> ConnectionTestResult {
+        let cleanModel = modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanModel.isEmpty else {
+            return ConnectionTestResult(isSuccess: false, latencyMs: nil, message: "Enter a model name first")
+        }
+        let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveBase = baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? provider.defaultBaseURL
+            : baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let start = ContinuousClock.now
+        do {
+            switch provider {
+            case .gemini:
+                guard !cleanKey.isEmpty else {
+                    return ConnectionTestResult(isSuccess: false, latencyMs: nil, message: "401 Missing API Key")
+                }
+                let url = try buildGeminiEndpointURL(baseURL: effectiveBase, model: cleanModel)
+                let body: [String: Any] = [
+                    "contents": [
+                        ["role": "user", "parts": [["text": "Reply with OK."]]]
+                    ],
+                    "generationConfig": [
+                        "temperature": 0.0,
+                        "maxOutputTokens": 16
+                    ]
+                ]
+                var request = URLRequest(url: url)
+                request.httpMethod = "POST"
+                request.timeoutInterval = requestTimeoutSeconds
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                request.setValue(cleanKey, forHTTPHeaderField: "x-goog-api-key")
+                request.httpBody = try JSONSerialization.data(withJSONObject: body)
+                _ = try await performRawHTTPRequest(request)
+
+            case .groq, .openRouter, .openAICompatible:
+                let url = try buildOpenAIEndpointURL(baseURL: effectiveBase)
+                if cleanKey.isEmpty && !isLocalHostURL(url) {
+                    return ConnectionTestResult(isSuccess: false, latencyMs: nil, message: "401 Missing API Key")
+                }
+                let messages: [[String: Any]] = [
+                    ["role": "user", "content": "Reply with OK."]
+                ]
+                _ = try await sendOpenAIChatRequest(
+                    url: url,
+                    provider: provider,
+                    model: cleanModel,
+                    apiKey: cleanKey,
+                    messages: messages,
+                    maxTokens: 16,
+                    useMaxCompletionTokens: false,
+                    includeResponseFormat: false
+                )
+
+            case .anthropic:
+                guard !cleanKey.isEmpty else {
+                    return ConnectionTestResult(isSuccess: false, latencyMs: nil, message: "401 Missing API Key")
+                }
+                let url = try buildAnthropicEndpointURL(baseURL: effectiveBase)
+                let body: [String: Any] = [
+                    "model": cleanModel,
+                    "max_tokens": 16,
+                    "temperature": 0.0,
+                    "messages": [
+                        ["role": "user", "content": [["type": "text", "text": "Reply with OK."]]]
+                    ]
+                ]
+                var request = URLRequest(url: url)
+                request.httpMethod = "POST"
+                request.timeoutInterval = requestTimeoutSeconds
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                request.setValue(cleanKey, forHTTPHeaderField: "x-api-key")
+                request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+                request.httpBody = try JSONSerialization.data(withJSONObject: body)
+                _ = try await performRawHTTPRequest(request)
+            }
+
+            let ms = elapsedMilliseconds(since: start)
+            return ConnectionTestResult(isSuccess: true, latencyMs: ms, message: "✓ Ready · \(ms)ms")
+        } catch let httpError as HTTPErrorWithHeaders {
+            return ConnectionTestResult(
+                isSuccess: false,
+                latencyMs: nil,
+                message: formatConnectionHTTPError(status: httpError.statusCode, message: httpError.message)
+            )
+        } catch {
+            return ConnectionTestResult(
+                isSuccess: false,
+                latencyMs: nil,
+                message: error.localizedDescription
+            )
+        }
+    }
+
+    private nonisolated static func elapsedMilliseconds(since start: ContinuousClock.Instant) -> Int {
+        let elapsed = ContinuousClock.now - start
+        return max(1, Int(elapsed.components.seconds * 1000) + Int(elapsed.components.attoseconds / 1_000_000_000_000_000))
+    }
+
+    private nonisolated static func formatConnectionHTTPError(status: Int, message: String) -> String {
+        switch status {
+        case 401:
+            return "401 Invalid Key"
+        case 403:
+            return "403 Access Denied"
+        case 404:
+            return "404 Model not found"
+        case 429:
+            return "429 Rate Limited"
+        default:
+            let short = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            if short.isEmpty {
+                return "HTTP \(status)"
+            }
+            return "\(status) \(String(short.prefix(64)))"
+        }
     }
 
     // MARK: - Public Waterfall Entry Point
@@ -141,11 +375,11 @@ enum LLMRouter {
             onStatusUpdate: onStatusUpdate
         )
 
-        // Zero-latency, zero-quota deduplication hit on normalized Vision OCR SHA-256 hash.
-        if let ocrHash = prepared.ocrHash,
+        if let cacheKey = prepared.cacheKey,
            let cached = answerCache.resolveGroundingResult(
-               forKey: ocrHash,
+               forKey: cacheKey,
                currentOCRLines: prepared.ocrLines,
+               currentVisualRows: prepared.visualRows,
                fullRowHighlight: config.fullRowHighlight
            ) {
             await onStatusUpdate?("Cache hit (0ms)")
@@ -155,6 +389,13 @@ enum LLMRouter {
                 highlightRects: cached.highlightRects,
                 inputText: cached.inputText,
                 inputBoxRect: cached.inputBoxRect,
+                reasoning: cached.reasoning,
+                servedProviderName: cached.servedProviderName,
+                servedModelName: cached.servedModelName,
+                latencyMs: 0,
+                questionSnippet: cached.questionSnippet ?? buildQuestionSnippet(from: prepared.visualRows),
+                ocrNormalizedText: cached.ocrNormalizedText ?? AnswerCache.normalizeOCRText(prepared.ocrLines),
+                failoverNotice: nil,
                 confidence: cached.confidence,
                 mode: cached.mode,
                 wasCacheHit: true
@@ -195,9 +436,8 @@ enum LLMRouter {
             throw LLMClient.LLMError.httpError(429, message)
         }
 
-        let maxTokens = config.maxTokens
         var lastError: Error?
-        var failedSlotSummary: String?
+        var failoverNotice: String?
 
         for (index, slot) in availableSlots.enumerated() {
             try Task.checkCancellation()
@@ -209,37 +449,82 @@ enum LLMRouter {
             }
 
             if index > 0 {
-                let banner = failedSlotSummary.map { "\($0) → \(slot.name)" }
-                    ?? "Failing over to \(slot.name)"
-                await quotaEngine.setLiveFailoverStatus(banner)
-                await onStatusUpdate?("Failover: \(slot.name) (\(slot.provider.shortName))...")
+                let notice = "Failover -> \(slot.name)"
+                failoverNotice = notice
+                await quotaEngine.setLiveFailoverStatus(notice)
+                await onStatusUpdate?(notice)
+                await MainActor.run {
+                    DiagnosticLog.shared.record("\(notice) (\(slot.provider.shortName) · \(model))")
+                }
             } else {
                 await onStatusUpdate?(
                     resolvedModeLabel(for: prepared) + " via \(slot.name)..."
                 )
             }
 
+            let callStart = ContinuousClock.now
             do {
                 let completion = try await executeSlotCall(
                     slot: slot,
                     model: model,
                     prepared: prepared,
-                    maxTokens: maxTokens
+                    maxTokens: maxTokens(for: config.assistanceMode, modelName: model)
                 )
-                return try await finalizeSuccess(
+                let primaryLatencyMs = elapsedMilliseconds(since: callStart)
+
+                // Parse & ground BEFORE recording quota success so malformed JSON fails over cleanly.
+                var result = try parseAndFinalizeResult(
                     completion: completion.parsed,
                     headers: completion.headers,
                     slot: slot,
-                    usedFailover: index > 0,
-                    failedSlotSummary: failedSlotSummary,
+                    servedModelName: model,
+                    latencyMs: primaryLatencyMs,
+                    failoverNotice: failoverNotice,
                     prepared: prepared,
-                    fullRowHighlight: config.fullRowHighlight,
+                    fullRowHighlight: config.fullRowHighlight
+                )
+
+                await quotaEngine.recordSuccess(
+                    for: slot,
+                    headers: completion.headers,
+                    inputTokens: completion.parsed.inputTokens,
+                    outputTokens: completion.parsed.outputTokens,
+                    explicitCostUSD: completion.parsed.explicitCostUSD
+                )
+
+                // Max Accuracy verification pass when primary returns low confidence (< 0.70).
+                if config.enableLowConfidenceVerification && result.confidence < lowConfidenceThreshold {
+                    if let verified = await runLowConfidenceVerificationPass(
+                        initialResult: result,
+                        slot: slot,
+                        primaryModel: model,
+                        nextSlots: Array(availableSlots.dropFirst(index + 1)),
+                        prepared: prepared,
+                        config: config,
+                        quotaEngine: quotaEngine,
+                        onStatusUpdate: onStatusUpdate
+                    ) {
+                        result = verified
+                    }
+                }
+
+                await finalizeQuotaAndCache(
+                    result: result,
+                    slot: slot,
+                    failoverNotice: failoverNotice,
+                    prepared: prepared,
+                    completionText: completion.parsed.text,
                     quotaEngine: quotaEngine,
                     answerCache: answerCache
                 )
+                return result
             } catch is CancellationError {
                 throw CancellationError()
             } catch let httpError as HTTPErrorWithHeaders {
+                let fallbackModel = slot.fallbackModelName.trimmingCharacters(in: .whitespacesAndNewlines)
+                let hasValidFallback = !fallbackModel.isEmpty && fallbackModel != model
+                let hasNextSlot = (index + 1) < availableSlots.count
+
                 if httpError.statusCode == 429 || httpError.statusCode == 503 {
                     let cooldown = await quotaEngine.recordRateLimitOrBusy(
                         for: slot,
@@ -248,34 +533,47 @@ enum LLMRouter {
                         errorBody: httpError.body,
                         errorMessage: httpError.message
                     )
-                    let reason = "\(slot.name) \(httpError.statusCode) (\(Int(cooldown.rounded()))s cooldown)"
-                    failedSlotSummary = reason
+                    let reason = "\(slot.name) \(httpError.statusCode) (\(Int(cooldown.rounded()))s)"
 
-                    let hasNextSlot = (index + 1) < availableSlots.count
-                    if !hasNextSlot,
-                       httpError.statusCode == 503,
-                       !slot.fallbackModelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                       slot.fallbackModelName.trimmingCharacters(in: .whitespacesAndNewlines) != model {
-                        let fallbackModel = slot.fallbackModelName.trimmingCharacters(in: .whitespacesAndNewlines)
-                        await onStatusUpdate?("\(slot.name) busy, trying \(fallbackModel)...")
+                    if hasValidFallback && (!hasNextSlot || httpError.statusCode == 503) {
+                        let fallbackBanner = "Failover -> \(fallbackModel)"
+                        await onStatusUpdate?(fallbackBanner)
                         do {
-                            let fallbackCompletion = try await executeSlotCall(
+                            let fbStart = ContinuousClock.now
+                            let fbCompletion = try await executeSlotCall(
                                 slot: slot,
                                 model: fallbackModel,
                                 prepared: prepared,
-                                maxTokens: maxTokens
+                                maxTokens: maxTokens(for: config.assistanceMode, modelName: fallbackModel)
                             )
-                            return try await finalizeSuccess(
-                                completion: fallbackCompletion.parsed,
-                                headers: fallbackCompletion.headers,
+                            let fbLatency = elapsedMilliseconds(since: fbStart)
+                            let fbResult = try parseAndFinalizeResult(
+                                completion: fbCompletion.parsed,
+                                headers: fbCompletion.headers,
                                 slot: slot,
-                                usedFailover: false,
-                                failedSlotSummary: nil,
+                                servedModelName: fallbackModel,
+                                latencyMs: fbLatency,
+                                failoverNotice: fallbackBanner,
                                 prepared: prepared,
-                                fullRowHighlight: config.fullRowHighlight,
+                                fullRowHighlight: config.fullRowHighlight
+                            )
+                            await quotaEngine.recordSuccess(
+                                for: slot,
+                                headers: fbCompletion.headers,
+                                inputTokens: fbCompletion.parsed.inputTokens,
+                                outputTokens: fbCompletion.parsed.outputTokens,
+                                explicitCostUSD: fbCompletion.parsed.explicitCostUSD
+                            )
+                            await finalizeQuotaAndCache(
+                                result: fbResult,
+                                slot: slot,
+                                failoverNotice: fallbackBanner,
+                                prepared: prepared,
+                                completionText: fbCompletion.parsed.text,
                                 quotaEngine: quotaEngine,
                                 answerCache: answerCache
                             )
+                            return fbResult
                         } catch let fallbackHTTP as HTTPErrorWithHeaders {
                             lastError = LLMClient.LLMError.httpError(fallbackHTTP.statusCode, fallbackHTTP.message)
                         } catch {
@@ -283,8 +581,9 @@ enum LLMRouter {
                         }
                     } else {
                         if hasNextSlot {
-                            let nextName = availableSlots[index + 1].name
-                            await quotaEngine.setLiveFailoverStatus("\(reason) → \(nextName)")
+                            let banner = "Failover -> \(availableSlots[index + 1].name)"
+                            failoverNotice = banner
+                            await quotaEngine.setLiveFailoverStatus(banner)
                         } else {
                             await quotaEngine.setLiveFailoverStatus(reason)
                         }
@@ -293,17 +592,69 @@ enum LLMRouter {
                     continue
                 }
 
-                // Other HTTP errors (401/402/403/500/502/504): fail over to next enabled slot.
-                failedSlotSummary = "\(slot.name) (\(httpError.statusCode))"
-                if (index + 1) < availableSlots.count {
-                    await quotaEngine.setLiveFailoverStatus("\(failedSlotSummary!) → \(availableSlots[index + 1].name)")
+                if httpError.statusCode == 404 && hasValidFallback {
+                    let fallbackBanner = "Failover -> \(fallbackModel)"
+                    await onStatusUpdate?(fallbackBanner)
+                    do {
+                        let fbStart = ContinuousClock.now
+                        let fbCompletion = try await executeSlotCall(
+                            slot: slot,
+                            model: fallbackModel,
+                            prepared: prepared,
+                            maxTokens: maxTokens(for: config.assistanceMode, modelName: fallbackModel)
+                        )
+                        let fbLatency = elapsedMilliseconds(since: fbStart)
+                        let fbResult = try parseAndFinalizeResult(
+                            completion: fbCompletion.parsed,
+                            headers: fbCompletion.headers,
+                            slot: slot,
+                            servedModelName: fallbackModel,
+                            latencyMs: fbLatency,
+                            failoverNotice: fallbackBanner,
+                            prepared: prepared,
+                            fullRowHighlight: config.fullRowHighlight
+                        )
+                        await quotaEngine.recordSuccess(
+                            for: slot,
+                            headers: fbCompletion.headers,
+                            inputTokens: fbCompletion.parsed.inputTokens,
+                            outputTokens: fbCompletion.parsed.outputTokens,
+                            explicitCostUSD: fbCompletion.parsed.explicitCostUSD
+                        )
+                        await finalizeQuotaAndCache(
+                            result: fbResult,
+                            slot: slot,
+                            failoverNotice: fallbackBanner,
+                            prepared: prepared,
+                            completionText: fbCompletion.parsed.text,
+                            quotaEngine: quotaEngine,
+                            answerCache: answerCache
+                        )
+                        return fbResult
+                    } catch let fallbackHTTP as HTTPErrorWithHeaders {
+                        lastError = LLMClient.LLMError.httpError(fallbackHTTP.statusCode, fallbackHTTP.message)
+                    } catch {
+                        lastError = error
+                    }
+                }
+
+                if hasNextSlot {
+                    let banner = "Failover -> \(availableSlots[index + 1].name)"
+                    failoverNotice = banner
+                    await quotaEngine.setLiveFailoverStatus(banner)
                 }
                 lastError = LLMClient.LLMError.httpError(httpError.statusCode, httpError.message)
                 continue
             } catch {
-                failedSlotSummary = "\(slot.name) error"
-                if (index + 1) < availableSlots.count {
-                    await quotaEngine.setLiveFailoverStatus("\(slot.name) failed → \(availableSlots[index + 1].name)")
+                // Malformed JSON, URL timeout (>12s), or network failure -> self-heal via next healthy slot.
+                let hasNextSlot = (index + 1) < availableSlots.count
+                if hasNextSlot {
+                    let banner = "Failover -> \(availableSlots[index + 1].name)"
+                    failoverNotice = banner
+                    await quotaEngine.setLiveFailoverStatus(banner)
+                    await MainActor.run {
+                        DiagnosticLog.shared.record("\(slot.name) failed (\(error.localizedDescription)) -> \(banner)")
+                    }
                 }
                 lastError = error
                 continue
@@ -313,7 +664,131 @@ enum LLMRouter {
         throw lastError ?? LLMClient.LLMError.invalidResponse("All API waterfall slots failed")
     }
 
-    // MARK: - Auto-Escalation (OCR First -> Multimodal JPEG < 15 Chars)
+    private static func runLowConfidenceVerificationPass(
+        initialResult: LLMClient.GroundingResult,
+        slot: SlotCandidate,
+        primaryModel: String,
+        nextSlots: [SlotCandidate],
+        prepared: PreparedPromptInput,
+        config: RouteRequestConfig,
+        quotaEngine: QuotaEngine,
+        onStatusUpdate: LLMClient.StatusHandler?
+    ) async -> LLMClient.GroundingResult? {
+        let verificationHint = "Verification pass: an earlier pass had low confidence and proposed [\(initialResult.optionsSummary ?? "none")] (\(initialResult.reasoning ?? "")). Carefully re-check the screenshot and OCR rows and return your definitive JSON."
+        let verifyPrepared = prepared.withVerificationHint(verificationHint)
+
+        let verifySlot: SlotCandidate
+        let verifyModel: String
+        let fb = slot.fallbackModelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !fb.isEmpty && fb != primaryModel {
+            verifySlot = slot
+            verifyModel = fb
+        } else if let backup = nextSlots.first(where: { !$0.modelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+            verifySlot = backup
+            verifyModel = backup.modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            return nil
+        }
+
+        await onStatusUpdate?("Verifying low confidence via \(verifyModel)...")
+        let start = ContinuousClock.now
+        do {
+            let completion = try await executeSlotCall(
+                slot: verifySlot,
+                model: verifyModel,
+                prepared: verifyPrepared,
+                maxTokens: maxTokens(for: config.assistanceMode, modelName: verifyModel)
+            )
+            let latency = elapsedMilliseconds(since: start)
+            let verified = try parseAndFinalizeResult(
+                completion: completion.parsed,
+                headers: completion.headers,
+                slot: verifySlot,
+                servedModelName: verifyModel,
+                latencyMs: latency,
+                failoverNotice: "Verified via \(AppState.friendlyModelDisplayName(verifyModel))",
+                prepared: prepared,
+                fullRowHighlight: config.fullRowHighlight
+            )
+            await quotaEngine.recordSuccess(
+                for: verifySlot,
+                headers: completion.headers,
+                inputTokens: completion.parsed.inputTokens,
+                outputTokens: completion.parsed.outputTokens,
+                explicitCostUSD: completion.parsed.explicitCostUSD
+            )
+            return verified.confidence >= initialResult.confidence ? verified : initialResult
+        } catch {
+            return nil
+        }
+    }
+
+    private static func parseAndFinalizeResult(
+        completion: ParsedCompletion,
+        headers: [String: String],
+        slot: SlotCandidate,
+        servedModelName: String,
+        latencyMs: Int,
+        failoverNotice: String?,
+        prepared: PreparedPromptInput,
+        fullRowHighlight: Bool
+    ) throws -> LLMClient.GroundingResult {
+        try parseUnifiedResponse(
+            from: completion.text,
+            visualRows: prepared.visualRows,
+            ocrLines: prepared.ocrLines,
+            assistanceMode: prepared.assistanceMode,
+            groundingMode: prepared.resolvedGroundingMode,
+            fullRowHighlight: fullRowHighlight,
+            servedProviderName: slot.provider.shortName,
+            servedModelName: servedModelName,
+            latencyMs: latencyMs,
+            failoverNotice: failoverNotice
+        )
+    }
+
+    private static func finalizeQuotaAndCache(
+        result: LLMClient.GroundingResult,
+        slot: SlotCandidate,
+        failoverNotice: String?,
+        prepared: PreparedPromptInput,
+        completionText: String,
+        quotaEngine: QuotaEngine,
+        answerCache: AnswerCache
+    ) async {
+        await quotaEngine.setLiveFailoverStatus(failoverNotice)
+
+        if slot.provider == .openRouter {
+            Task { @MainActor in
+                await quotaEngine.refreshOpenRouterKeys(for: [slot])
+            }
+        }
+
+        if let cacheKey = prepared.cacheKey {
+            let decoded = try? LLMClient.decodeJSON(UnifiedResponsePayload.self, from: completionText)
+            let cachedChoices = buildAnswerChoices(from: decoded)
+            answerCache.set(
+                AnswerCache.CachedAnswer(
+                    solvedMode: result.solvedMode,
+                    selectedOptions: result.selectedOptions,
+                    selectedLineIDs: decoded?.line_ids ?? [],
+                    answerItems: cachedChoices,
+                    fallbackHighlightRects: result.highlightRects,
+                    inputText: result.inputText,
+                    inputBoxRect: result.inputBoxRect,
+                    reasoning: result.reasoning,
+                    servedProviderName: result.servedProviderName,
+                    servedModelName: result.servedModelName,
+                    questionSnippet: result.questionSnippet,
+                    confidence: result.confidence,
+                    mode: result.mode
+                ),
+                forKey: cacheKey
+            )
+        }
+    }
+
+    // MARK: - Hybrid Vision + Structured OCR Preparation
 
     private static func preparePromptInput(
         image: CGImage,
@@ -322,96 +797,111 @@ enum LLMRouter {
         onStatusUpdate: LLMClient.StatusHandler?
     ) async throws -> PreparedPromptInput {
         switch groundingMode {
-        case .visionBox:
-            let ocrLines = (try? await VisionOCRService.recognizeLines(in: image)) ?? []
-            let ocrHash = (ocrCharacterCount(in: ocrLines) >= autoEscalationMinimumOCRCharacters)
-                ? AnswerCache.questionHash(from: ocrLines)
-                : nil
-            let jpeg = try await encodeVisionJPEG(image: image)
-            return .visionJPEG(
-                jpegData: jpeg,
-                userPrompt: buildVisionUserPrompt(assistanceMode: assistanceMode),
-                assistanceMode: assistanceMode,
-                ocrLines: ocrLines,
-                ocrHash: ocrHash
-            )
-
         case .localOCR:
+            await onStatusUpdate?("Running Apple Vision OCR...")
             let ocrLines = try await VisionOCRService.recognizeLines(in: image)
             guard !ocrLines.isEmpty else {
                 throw LLMClient.LLMError.noTextDetected
             }
-            let ocrHash = AnswerCache.questionHash(from: ocrLines)
+            let visualRows = VisionOCRService.extractVisualRows(from: ocrLines)
+            let cacheKey = AnswerCache.questionHash(from: ocrLines)
             return .localOCR(
                 lines: ocrLines,
-                userPrompt: buildOCRUserPrompt(lines: ocrLines, assistanceMode: assistanceMode),
+                rows: visualRows,
+                userPrompt: buildOCRUserPrompt(rows: visualRows, assistanceMode: assistanceMode),
                 assistanceMode: assistanceMode,
-                ocrHash: ocrHash
+                cacheKey: cacheKey
+            )
+
+        case .visionBox:
+            await onStatusUpdate?("Preparing high-res vision crop...")
+            let ocrLines = (try? await VisionOCRService.recognizeLines(in: image)) ?? []
+            let visualRows = VisionOCRService.extractVisualRows(from: ocrLines)
+            let jpeg = try await encodeVisionJPEG(image: image)
+            let visualHash = AutomationEngine.croppedDHash(of: image)
+            let cacheKey = (ocrCharacterCount(in: ocrLines) >= autoMinimumOCRCharactersForCache)
+                ? AnswerCache.questionHash(from: ocrLines, visualDHash: visualHash)
+                : nil
+            return .visionBox(
+                jpegData: jpeg,
+                lines: ocrLines,
+                rows: visualRows,
+                userPrompt: buildHybridUserPrompt(rows: visualRows, assistanceMode: assistanceMode),
+                assistanceMode: assistanceMode,
+                cacheKey: cacheKey
             )
 
         case .auto:
-            await onStatusUpdate?("Running Apple Vision OCR...")
-            let ocrLines = try await VisionOCRService.recognizeLines(in: image)
-            let charCount = ocrCharacterCount(in: ocrLines)
-            if charCount >= autoEscalationMinimumOCRCharacters {
-                let ocrHash = AnswerCache.questionHash(from: ocrLines)
-                return .localOCR(
-                    lines: ocrLines,
-                    userPrompt: buildOCRUserPrompt(lines: ocrLines, assistanceMode: assistanceMode),
-                    assistanceMode: assistanceMode,
-                    ocrHash: ocrHash
-                )
-            }
-            await onStatusUpdate?("OCR < 15 chars (\(charCount)) — escalating to Vision JPEG...")
+            await onStatusUpdate?("Extracting OCR & crisp vision crop...")
+            let ocrLines = (try? await VisionOCRService.recognizeLines(in: image)) ?? []
+            let visualRows = VisionOCRService.extractVisualRows(from: ocrLines)
             let jpeg = try await encodeVisionJPEG(image: image)
-            return .visionJPEG(
+            let visualHash = AutomationEngine.croppedDHash(of: image)
+            let cacheKey = (ocrCharacterCount(in: ocrLines) >= autoMinimumOCRCharactersForCache)
+                ? AnswerCache.questionHash(from: ocrLines, visualDHash: visualHash)
+                : nil
+            return .hybridVisionOCR(
                 jpegData: jpeg,
-                userPrompt: buildVisionUserPrompt(assistanceMode: assistanceMode),
+                lines: ocrLines,
+                rows: visualRows,
+                userPrompt: buildHybridUserPrompt(rows: visualRows, assistanceMode: assistanceMode),
+                ocrFallbackPrompt: buildOCRUserPrompt(rows: visualRows, assistanceMode: assistanceMode),
                 assistanceMode: assistanceMode,
-                ocrLines: ocrLines,
-                ocrHash: nil
+                cacheKey: cacheKey
             )
         }
     }
 
     private static func encodeVisionJPEG(image: CGImage) async throws -> Data {
         try await Task.detached(priority: .userInitiated) {
-            try LLMClient.resizeAndEncodeJPEG(image: image, maxEdge: 1024, quality: 0.82)
+            try LLMClient.resizeAndEncodeJPEG(image: image, maxEdge: 1600, quality: 0.85)
         }.value
     }
 
     private nonisolated static func buildOCRUserPrompt(
-        lines: [OCRLine],
+        rows: [OCRVisualRow],
         assistanceMode: AppState.AssistanceMode
     ) -> String {
-        let modeDirective: String
-        switch assistanceMode {
-        case .highlighter, .autoMCQ:
-            modeDirective = "Mode: Auto-MCQ. Set mode to mcq_single or mcq_multi, select the correct option(s) in selected_options, and return all matching line_ids for each selected option (including option letter/badge and option text)."
-        case .autoInput:
-            modeDirective = "Mode: Auto-Input. Set mode to text_input, provide the concise exact answer in input_text (and selected_options), and include the input/question line_ids if applicable (or [])."
-        case .autoPilot:
-            modeDirective = "Mode: AutoPilot (Smart). Classify the question as mcq_single, mcq_multi, or text_input and populate selected_options, line_ids, and input_text accordingly."
-        }
-        let formattedLines = VisionOCRService.formatPromptLines(lines)
+        let modeDirective = directiveHeader(for: assistanceMode)
+        let formattedRows = VisionOCRService.formatPromptRows(rows)
         return """
         \(modeDirective)
 
-        OCR lines:
-        \(formattedLines)
+        Detected OCR rows (top to bottom):
+        \(formattedRows)
         """
     }
 
-    private nonisolated static func buildVisionUserPrompt(
+    private nonisolated static func buildHybridUserPrompt(
+        rows: [OCRVisualRow],
         assistanceMode: AppState.AssistanceMode
     ) -> String {
+        let modeDirective = directiveHeader(for: assistanceMode)
+        if rows.isEmpty {
+            return """
+            \(modeDirective)
+            No OCR text lines were detected; rely carefully on the attached high-resolution screenshot and return 0..1000 top-left box_2d coordinates.
+            """
+        }
+        let formattedRows = VisionOCRService.formatPromptRows(rows)
+        return """
+        \(modeDirective)
+
+        Use BOTH the attached high-resolution screenshot (verify code syntax, subscripts, symbols, and diagrams) AND the detected OCR rows below (use row_id, label, and exact text):
+
+        Detected OCR rows (top to bottom):
+        \(formattedRows)
+        """
+    }
+
+    private nonisolated static func directiveHeader(for assistanceMode: AppState.AssistanceMode) -> String {
         switch assistanceMode {
         case .highlighter, .autoMCQ:
-            return "Mode: Auto-MCQ. Analyze the attached screenshot, set mode to mcq_single or mcq_multi, and return selected_options plus 0..1000 top-left boxes_2d covering each correct option's full row/card."
+            return "Mode: Auto-MCQ. Verify the correct answer(s) in \"reasoning\" first. Set \"is_multi_select\" to true if multiple choices apply, else false, and populate \"answers\" with every winning choice."
         case .autoInput:
-            return "Mode: Auto-Input. Analyze the attached screenshot, set mode to text_input, and return input_text plus 0..1000 top-left input_box_2d [ymin, xmin, ymax, xmax] for the text input field (if visible)."
+            return "Mode: Auto-Input. Verify the exact answer in \"reasoning\" first, set \"mode\": \"text_input\", put the concise answer string to type in \"input_text\" (and \"answers\"), and include \"input_box_2d\" if visible."
         case .autoPilot:
-            return "Mode: AutoPilot (Smart). Analyze the attached screenshot, classify mode as mcq_single, mcq_multi, or text_input, and return selected_options + boxes_2d (for MCQ) or input_text + input_box_2d (for text_input)."
+            return "Mode: AutoPilot (Smart). Verify the answer in \"reasoning\" first. Classify \"mode\" as \"mcq_single\", \"mcq_multi\", or \"text_input\", and return \"answers\" (plus \"input_text\" and \"input_box_2d\" if text_input)."
         }
     }
 
@@ -419,59 +909,67 @@ enum LLMRouter {
         switch prepared {
         case .localOCR:
             return "Solving (OCR text)"
-        case .visionJPEG:
-            return "Solving (Vision JPEG)"
+        case .hybridVisionOCR:
+            return "Solving (Vision + OCR)"
+        case .visionBox:
+            return "Solving (Vision crop)"
         }
     }
 
-    // MARK: - Finalize Success & Grounding
-
-    private static func finalizeSuccess(
-        completion: ParsedCompletion,
-        headers: [String: String],
-        slot: SlotCandidate,
-        usedFailover: Bool,
-        failedSlotSummary: String?,
-        prepared: PreparedPromptInput,
-        fullRowHighlight: Bool,
-        quotaEngine: QuotaEngine,
-        answerCache: AnswerCache
-    ) async throws -> LLMClient.GroundingResult {
-        await quotaEngine.recordSuccess(
-            for: slot,
-            headers: headers,
-            inputTokens: completion.inputTokens,
-            outputTokens: completion.outputTokens,
-            explicitCostUSD: completion.explicitCostUSD
-        )
-
-        if usedFailover, let failedSlotSummary {
-            await quotaEngine.setLiveFailoverStatus("Failover active: \(slot.name) (after \(failedSlotSummary))")
-        } else {
-            await quotaEngine.setLiveFailoverStatus(nil)
-        }
-
-        if slot.provider == .openRouter {
-            Task { @MainActor in
-                await quotaEngine.refreshOpenRouterKeys(for: [slot])
-            }
-        }
-
-        let payload = try LLMClient.decodeJSON(UnifiedResponsePayload.self, from: completion.text)
-        var selectedOptions = (payload.selected_options ?? [])
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    nonisolated static func buildQuestionSnippet(from rows: [OCRVisualRow]) -> String {
+        let candidates = rows
+            .map { $0.fullText.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+            .filter { $0.range(of: #"(?i)^question\s+\d+\s+of\s+\d+"#, options: .regularExpression) == nil }
+        let joined = (candidates.isEmpty ? rows.map(\.fullText) : candidates)
+            .prefix(2)
+            .joined(separator: " ")
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+        if joined.count <= 110 {
+            return joined.isEmpty ? "Visual Question" : joined
+        }
+        return String(joined.prefix(107)) + "..."
+    }
+
+    // MARK: - Unified JSON Parser & Grounding
+
+    nonisolated static func parseUnifiedResponse(
+        from rawText: String,
+        visualRows: [OCRVisualRow],
+        ocrLines: [OCRLine],
+        assistanceMode: AppState.AssistanceMode,
+        groundingMode: LLMClient.ResolvedGroundingMode,
+        fullRowHighlight: Bool,
+        servedProviderName: String? = nil,
+        servedModelName: String? = nil,
+        latencyMs: Int? = nil,
+        failoverNotice: String? = nil
+    ) throws -> LLMClient.GroundingResult {
+        let payload = try LLMClient.decodeJSON(UnifiedResponsePayload.self, from: rawText)
+        let answerChoices = buildAnswerChoices(from: payload)
+
         let rawInputText = payload.input_text?.trimmingCharacters(in: .whitespacesAndNewlines)
         let fallbackAnswer = payload.answer_text?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reasoningText = payload.reasoning?
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanReasoning = (reasoningText?.isEmpty == false) ? reasoningText : nil
+
+        let isMultiFlag = payload.is_multi_select ?? false
+        let modeLower = payload.mode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
         let resolvedMode: LLMClient.SolvedQuestionMode
-        if let modeString = payload.mode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-           let parsedMode = LLMClient.SolvedQuestionMode(rawValue: modeString) {
-            resolvedMode = parsedMode
-        } else if prepared.assistanceMode == .autoInput || (rawInputText?.isEmpty == false) {
+        if modeLower == LLMClient.SolvedQuestionMode.textInput.rawValue
+            || (assistanceMode == .autoInput && (rawInputText?.isEmpty == false || !answerChoices.isEmpty)) {
             resolvedMode = .textInput
-        } else if selectedOptions.count > 1 {
+        } else if isMultiFlag || modeLower == LLMClient.SolvedQuestionMode.mcqMulti.rawValue || answerChoices.count > 1 {
             resolvedMode = .mcqMulti
+        } else if let modeLower, let parsed = LLMClient.SolvedQuestionMode(rawValue: modeLower) {
+            resolvedMode = parsed
+        } else if rawInputText?.isEmpty == false {
+            resolvedMode = .textInput
         } else {
             resolvedMode = .mcqSingle
         }
@@ -480,97 +978,111 @@ enum LLMRouter {
         if let rawInputText, !rawInputText.isEmpty {
             finalInputText = rawInputText
         } else if resolvedMode == .textInput {
-            finalInputText = selectedOptions.first ?? ((fallbackAnswer?.isEmpty == false) ? fallbackAnswer : nil)
+            let firstChoiceText = answerChoices.first?.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let firstChoiceText, !firstChoiceText.isEmpty {
+                finalInputText = firstChoiceText
+            } else if let fallbackAnswer, !fallbackAnswer.isEmpty {
+                finalInputText = fallbackAnswer
+            } else {
+                finalInputText = nil
+            }
         } else {
             finalInputText = nil
         }
 
-        if selectedOptions.isEmpty {
-            if let fallbackAnswer, !fallbackAnswer.isEmpty {
-                selectedOptions = [fallbackAnswer]
-            } else if let finalInputText, !finalInputText.isEmpty {
-                selectedOptions = [finalInputText]
-            }
-        }
-
-        let inputBoxRect = payload.input_box_2d.flatMap(normalizedRect(fromBox2D:))
+        let inputBoxRect = payload.input_box_2d.flatMap(LLMClient.normalizedTopLeftRect(fromBox2D:))
         let confidence = LLMClient.normalizeConfidence(payload.confidence ?? 0.9)
 
-        switch prepared {
-        case .localOCR(let ocrLines, _, _, let ocrHash):
-            let selectedLineIDs = payload.line_ids ?? []
-            let rects = LLMClient.buildTopLeftHighlightRects(
+        let grounded = LLMClient.groundAnswers(
+            answerChoices,
+            isMultiSelect: resolvedMode == .mcqMulti,
+            against: visualRows,
+            fullRowHighlight: fullRowHighlight,
+            fallbackBoxes2D: payload.boxes_2d ?? []
+        )
+
+        var finalRects = grounded.rects
+        if finalRects.isEmpty, let lineIDs = payload.line_ids, !lineIDs.isEmpty, !ocrLines.isEmpty {
+            finalRects = LLMClient.buildTopLeftHighlightRects(
                 from: ocrLines,
-                selectedLineIDs: selectedLineIDs,
-                selectedOptions: selectedOptions,
+                selectedLineIDs: lineIDs,
+                selectedOptions: grounded.displayOptions,
                 fullRowHighlight: fullRowHighlight
             )
-            let result = LLMClient.GroundingResult(
-                solvedMode: resolvedMode,
-                selectedOptions: selectedOptions,
-                highlightRects: rects,
-                inputText: finalInputText,
-                inputBoxRect: inputBoxRect,
-                confidence: confidence,
-                mode: .localOCR
-            )
-            if let ocrHash {
-                answerCache.set(
-                    AnswerCache.CachedAnswer(
-                        solvedMode: result.solvedMode,
-                        selectedOptions: result.selectedOptions,
-                        selectedLineIDs: selectedLineIDs,
-                        fallbackHighlightRects: result.highlightRects,
-                        inputText: result.inputText,
-                        inputBoxRect: result.inputBoxRect,
-                        confidence: result.confidence,
-                        mode: result.mode
-                    ),
-                    forKey: ocrHash
-                )
-            }
-            return result
-
-        case .visionJPEG(_, _, _, _, let ocrHash):
-            let rects = (payload.boxes_2d ?? []).compactMap(normalizedRect(fromBox2D:))
-            let result = LLMClient.GroundingResult(
-                solvedMode: resolvedMode,
-                selectedOptions: selectedOptions,
-                highlightRects: rects,
-                inputText: finalInputText,
-                inputBoxRect: inputBoxRect,
-                confidence: confidence,
-                mode: .visionBox
-            )
-            if let ocrHash {
-                answerCache.set(
-                    AnswerCache.CachedAnswer(
-                        solvedMode: result.solvedMode,
-                        selectedOptions: result.selectedOptions,
-                        selectedLineIDs: [],
-                        fallbackHighlightRects: result.highlightRects,
-                        inputText: result.inputText,
-                        inputBoxRect: result.inputBoxRect,
-                        confidence: result.confidence,
-                        mode: result.mode
-                    ),
-                    forKey: ocrHash
-                )
-            }
-            return result
         }
+
+        var selectedOptions = grounded.displayOptions
+        if selectedOptions.isEmpty {
+            selectedOptions = answerChoices
+                .map { !$0.label.isEmpty ? $0.label : $0.text }
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        }
+        if selectedOptions.isEmpty, let finalInputText, !finalInputText.isEmpty {
+            selectedOptions = [finalInputText]
+        }
+        if selectedOptions.isEmpty, let fallbackAnswer, !fallbackAnswer.isEmpty {
+            selectedOptions = [fallbackAnswer]
+        }
+
+        let normalizedOCR = ocrLines.isEmpty ? nil : AnswerCache.normalizeOCRText(ocrLines)
+        let snippet = buildQuestionSnippet(from: visualRows)
+
+        return LLMClient.GroundingResult(
+            solvedMode: resolvedMode,
+            selectedOptions: selectedOptions,
+            highlightRects: finalRects,
+            inputText: finalInputText,
+            inputBoxRect: inputBoxRect,
+            reasoning: cleanReasoning,
+            servedProviderName: servedProviderName,
+            servedModelName: servedModelName,
+            latencyMs: latencyMs,
+            questionSnippet: snippet,
+            ocrNormalizedText: normalizedOCR,
+            failoverNotice: failoverNotice,
+            confidence: confidence,
+            mode: groundingMode,
+            wasCacheHit: false
+        )
     }
 
-    private nonisolated static func normalizedRect(fromBox2D box: [Int]) -> CGRect? {
-        guard box.count == 4 else { return nil }
-        let y0 = LLMClient.clampUnit(Double(min(box[0], box[2])) / 1000.0)
-        let x0 = LLMClient.clampUnit(Double(min(box[1], box[3])) / 1000.0)
-        let y1 = LLMClient.clampUnit(Double(max(box[0], box[2])) / 1000.0)
-        let x1 = LLMClient.clampUnit(Double(max(box[1], box[3])) / 1000.0)
-        let width = x1 - x0
-        let height = y1 - y0
-        guard width > 0.002, height > 0.002 else { return nil }
-        return CGRect(x: x0, y: y0, width: width, height: height)
+    private nonisolated static func buildAnswerChoices(from payload: UnifiedResponsePayload?) -> [LLMClient.AnswerChoice] {
+        guard let payload else { return [] }
+        if let answers = payload.answers, !answers.isEmpty {
+            return answers.compactMap { item in
+                let label = item.label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let text = item.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if label.isEmpty && text.isEmpty && item.box_2d == nil && item.row_id == nil {
+                    return nil
+                }
+                return LLMClient.AnswerChoice(
+                    label: label,
+                    text: text,
+                    rowID: item.row_id,
+                    box2D: item.box_2d
+                )
+            }
+        }
+
+        let legacyOptions = (payload.selected_options ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if !legacyOptions.isEmpty {
+            return legacyOptions.enumerated().map { idx, opt in
+                let box = (payload.boxes_2d != nil && idx < payload.boxes_2d!.count) ? payload.boxes_2d![idx] : nil
+                if opt.count <= 3 {
+                    return LLMClient.AnswerChoice(label: opt, text: "", box2D: box)
+                }
+                return LLMClient.AnswerChoice(label: "", text: opt, box2D: box)
+            }
+        }
+
+        if let fallback = payload.answer_text?.trimmingCharacters(in: .whitespacesAndNewlines), !fallback.isEmpty {
+            return [LLMClient.AnswerChoice(label: fallback.count <= 3 ? fallback : "", text: fallback)]
+        }
+
+        return []
     }
 
     // MARK: - Provider Wire Calls
@@ -583,13 +1095,21 @@ enum LLMRouter {
     ) async throws -> (parsed: ParsedCompletion, headers: [String: String]) {
         let userPrompt: String
         let jpegData: Data?
+        let ocrFallbackPrompt: String?
+
         switch prepared {
-        case .localOCR(_, let prompt, _, _):
+        case .localOCR(_, _, let prompt, _, _):
             userPrompt = prompt
             jpegData = nil
-        case .visionJPEG(let data, let prompt, _, _, _):
+            ocrFallbackPrompt = nil
+        case .hybridVisionOCR(let data, _, _, let prompt, let fallbackPrompt, _, _):
             userPrompt = prompt
             jpegData = data
+            ocrFallbackPrompt = fallbackPrompt
+        case .visionBox(let data, _, _, let prompt, _, _):
+            userPrompt = prompt
+            jpegData = data
+            ocrFallbackPrompt = nil
         }
 
         if isAnthropicRequest(slot: slot) {
@@ -621,18 +1141,38 @@ enum LLMRouter {
             return (parsed, response.headers)
 
         case .groq, .openRouter, .openAICompatible:
-            let response = try await postOpenAICompatible(
-                provider: slot.provider,
-                baseURL: slot.baseURL,
-                model: model,
-                apiKey: slot.apiKey,
-                systemPrompt: canonicalSystemPrompt,
-                userPrompt: userPrompt,
-                jpegData: jpegData,
-                maxTokens: maxTokens
-            )
-            let parsed = try extractOpenAICompletion(from: response.data)
-            return (parsed, response.headers)
+            do {
+                let response = try await postOpenAICompatible(
+                    provider: slot.provider,
+                    baseURL: slot.baseURL,
+                    model: model,
+                    apiKey: slot.apiKey,
+                    systemPrompt: canonicalSystemPrompt,
+                    userPrompt: userPrompt,
+                    jpegData: jpegData,
+                    maxTokens: maxTokens
+                )
+                let parsed = try extractOpenAICompletion(from: response.data)
+                return (parsed, response.headers)
+            } catch let httpError as HTTPErrorWithHeaders where httpError.statusCode == 400 && jpegData != nil {
+                let lower = httpError.message.lowercased()
+                let isImageRejection = lower.contains("image") || lower.contains("vision") || lower.contains("multimodal") || lower.contains("content")
+                if isImageRejection, let ocrFallbackPrompt, !prepared.visualRows.isEmpty {
+                    let response = try await postOpenAICompatible(
+                        provider: slot.provider,
+                        baseURL: slot.baseURL,
+                        model: model,
+                        apiKey: slot.apiKey,
+                        systemPrompt: canonicalSystemPrompt,
+                        userPrompt: ocrFallbackPrompt,
+                        jpegData: nil,
+                        maxTokens: maxTokens
+                    )
+                    let parsed = try extractOpenAICompletion(from: response.data)
+                    return (parsed, response.headers)
+                }
+                throw httpError
+            }
 
         case .anthropic:
             let response = try await postAnthropic(
@@ -696,6 +1236,48 @@ enum LLMRouter {
             ])
         }
 
+        do {
+            return try await sendGeminiRequest(
+                endpointURL: endpointURL,
+                apiKey: trimmedKey,
+                systemPrompt: systemPrompt,
+                parts: parts,
+                maxTokens: maxTokens,
+                includeResponseSchema: true
+            )
+        } catch let httpError as HTTPErrorWithHeaders where httpError.statusCode == 400 {
+            let lower = httpError.message.lowercased()
+            if lower.contains("schema") || lower.contains("responseschema") {
+                return try await sendGeminiRequest(
+                    endpointURL: endpointURL,
+                    apiKey: trimmedKey,
+                    systemPrompt: systemPrompt,
+                    parts: parts,
+                    maxTokens: maxTokens,
+                    includeResponseSchema: false
+                )
+            }
+            throw httpError
+        }
+    }
+
+    private nonisolated static func sendGeminiRequest(
+        endpointURL: URL,
+        apiKey: String,
+        systemPrompt: String,
+        parts: [[String: Any]],
+        maxTokens: Int,
+        includeResponseSchema: Bool
+    ) async throws -> RawHTTPResponse {
+        var generationConfig: [String: Any] = [
+            "temperature": 0.1,
+            "maxOutputTokens": maxTokens,
+            "responseMimeType": "application/json"
+        ]
+        if includeResponseSchema {
+            generationConfig["responseSchema"] = geminiUnifiedSchema()
+        }
+
         let body: [String: Any] = [
             "systemInstruction": [
                 "parts": [
@@ -708,19 +1290,14 @@ enum LLMRouter {
                     "parts": parts
                 ]
             ],
-            "generationConfig": [
-                "temperature": 0.1,
-                "maxOutputTokens": maxTokens,
-                "responseMimeType": "application/json",
-                "responseSchema": geminiUnifiedSchema()
-            ]
+            "generationConfig": generationConfig
         ]
 
         var request = URLRequest(url: endpointURL)
         request.httpMethod = "POST"
-        request.timeoutInterval = 35
+        request.timeoutInterval = requestTimeoutSeconds
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue(trimmedKey, forHTTPHeaderField: "x-goog-api-key")
+        request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         return try await performRawHTTPRequest(request)
@@ -730,23 +1307,31 @@ enum LLMRouter {
         [
             "type": "OBJECT",
             "properties": [
-                "mode": [
+                "reasoning": [
                     "type": "STRING"
                 ],
-                "selected_options": [
-                    "type": "ARRAY",
-                    "items": ["type": "STRING"]
-                ],
-                "line_ids": [
-                    "type": "ARRAY",
-                    "items": ["type": "INTEGER"]
-                ],
-                "boxes_2d": [
+                "answers": [
                     "type": "ARRAY",
                     "items": [
-                        "type": "ARRAY",
-                        "items": ["type": "INTEGER"]
+                        "type": "OBJECT",
+                        "properties": [
+                            "label": ["type": "STRING"],
+                            "text": ["type": "STRING"],
+                            "row_id": ["type": "INTEGER", "nullable": true],
+                            "box_2d": [
+                                "type": "ARRAY",
+                                "items": ["type": "INTEGER"],
+                                "nullable": true
+                            ]
+                        ],
+                        "required": ["label", "text"]
                     ]
+                ],
+                "is_multi_select": [
+                    "type": "BOOLEAN"
+                ],
+                "mode": [
+                    "type": "STRING"
                 ],
                 "input_text": [
                     "type": "STRING",
@@ -761,7 +1346,7 @@ enum LLMRouter {
                     "type": "NUMBER"
                 ]
             ],
-            "required": ["mode", "selected_options", "line_ids", "confidence"]
+            "required": ["reasoning", "answers", "is_multi_select", "confidence"]
         ]
     }
 
@@ -880,7 +1465,7 @@ enum LLMRouter {
         } catch let httpError as HTTPErrorWithHeaders where httpError.statusCode == 400 {
             let lower = httpError.message.lowercased()
             let needsCompletionTokens = lower.contains("max_completion_tokens")
-            let rejectResponseFormat = lower.contains("response_format")
+            let rejectResponseFormat = lower.contains("response_format") || lower.contains("json_object")
             guard needsCompletionTokens || rejectResponseFormat else {
                 throw httpError
             }
@@ -923,7 +1508,7 @@ enum LLMRouter {
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = 35
+        request.timeoutInterval = requestTimeoutSeconds
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if !apiKey.isEmpty {
             request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
@@ -1049,7 +1634,7 @@ enum LLMRouter {
 
         var request = URLRequest(url: endpointURL)
         request.httpMethod = "POST"
-        request.timeoutInterval = 35
+        request.timeoutInterval = requestTimeoutSeconds
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(trimmedKey, forHTTPHeaderField: "x-api-key")
         request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")

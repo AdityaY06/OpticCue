@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 
 enum LLMClient {
     enum ResolvedGroundingMode: Sendable {
+        case hybridVisionOCR
         case visionBox
         case localOCR
     }
@@ -17,12 +18,33 @@ enum LLMClient {
         case textInput = "text_input"
     }
 
+    struct AnswerChoice: Codable, Sendable, Equatable {
+        let label: String
+        let text: String
+        let rowID: Int?
+        let box2D: [Int]?
+
+        init(label: String, text: String, rowID: Int? = nil, box2D: [Int]? = nil) {
+            self.label = label
+            self.text = text
+            self.rowID = rowID
+            self.box2D = box2D
+        }
+    }
+
     struct GroundingResult: Sendable {
         let solvedMode: SolvedQuestionMode
         let selectedOptions: [String]
         let highlightRects: [CGRect]
         let inputText: String?
         let inputBoxRect: CGRect?
+        let reasoning: String?
+        let servedProviderName: String?
+        let servedModelName: String?
+        let latencyMs: Int?
+        let questionSnippet: String?
+        let ocrNormalizedText: String?
+        let failoverNotice: String?
         let confidence: Double
         let mode: ResolvedGroundingMode
         let wasCacheHit: Bool
@@ -33,6 +55,13 @@ enum LLMClient {
             highlightRects: [CGRect],
             inputText: String? = nil,
             inputBoxRect: CGRect? = nil,
+            reasoning: String? = nil,
+            servedProviderName: String? = nil,
+            servedModelName: String? = nil,
+            latencyMs: Int? = nil,
+            questionSnippet: String? = nil,
+            ocrNormalizedText: String? = nil,
+            failoverNotice: String? = nil,
             confidence: Double,
             mode: ResolvedGroundingMode,
             wasCacheHit: Bool = false
@@ -42,6 +71,13 @@ enum LLMClient {
             self.highlightRects = highlightRects
             self.inputText = inputText
             self.inputBoxRect = inputBoxRect
+            self.reasoning = reasoning
+            self.servedProviderName = servedProviderName
+            self.servedModelName = servedModelName
+            self.latencyMs = latencyMs
+            self.questionSnippet = questionSnippet
+            self.ocrNormalizedText = ocrNormalizedText
+            self.failoverNotice = failoverNotice
             self.confidence = confidence
             self.mode = mode
             self.wasCacheHit = wasCacheHit
@@ -96,11 +132,312 @@ enum LLMClient {
         }
     }
 
-    private static let verticalRowPadding: CGFloat = 0.015
+    private static let verticalRowPadding: CGFloat = 0.012
+    private static let columnHorizontalPadding: CGFloat = 0.015
     private static let fullRowMinX: CGFloat = 0.02
     private static let fullRowMaxX: CGFloat = 0.98
 
-    // MARK: - OCR Grouping & Coordinate Conversion
+    // MARK: - Dual Label + Fuzzy Text Option Grounding
+
+    static func groundAnswers(
+        _ answers: [AnswerChoice],
+        isMultiSelect: Bool,
+        against rows: [OCRVisualRow],
+        fullRowHighlight: Bool,
+        fallbackBoxes2D: [[Int]] = []
+    ) -> (rects: [CGRect], displayOptions: [String]) {
+        let effectiveAnswers: [AnswerChoice]
+        if isMultiSelect || answers.count <= 1 {
+            effectiveAnswers = answers
+        } else {
+            effectiveAnswers = Array(answers.prefix(1))
+        }
+
+        var rects: [CGRect] = []
+        var displayOptions: [String] = []
+        var usedRowIDs: Set<Int> = []
+
+        for answer in effectiveAnswers {
+            let cleanLabel = answer.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanText = answer.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let display = formatDisplayChoice(label: cleanLabel, text: cleanText)
+            if !display.isEmpty {
+                displayOptions.append(display)
+            }
+
+            let boxRect = answer.box2D.flatMap(normalizedTopLeftRect(fromBox2D:))
+
+            if let matchedRow = bestMatchingRow(
+                for: answer,
+                visionBoxRect: boxRect,
+                in: rows,
+                excluding: usedRowIDs
+            ) {
+                usedRowIDs.insert(matchedRow.id)
+                if let rect = highlightRect(for: matchedRow, fullRowHighlight: fullRowHighlight) {
+                    rects.append(rect)
+                }
+            } else if let boxRect {
+                rects.append(boxRect)
+            }
+        }
+
+        if rects.isEmpty && !fallbackBoxes2D.isEmpty {
+            rects = fallbackBoxes2D.compactMap(normalizedTopLeftRect(fromBox2D:))
+        }
+
+        return (rects, displayOptions)
+    }
+
+    private static func bestMatchingRow(
+        for answer: AnswerChoice,
+        visionBoxRect: CGRect?,
+        in rows: [OCRVisualRow],
+        excluding usedRowIDs: Set<Int>
+    ) -> OCRVisualRow? {
+        guard !rows.isEmpty else { return nil }
+
+        let targetText = normalizeOptionText(answer.text)
+        let targetLabel = normalizeOptionLabel(answer.label)
+
+        var bestRow: OCRVisualRow?
+        var bestScore: Double = -Double.infinity
+
+        for row in rows where !usedRowIDs.contains(row.id) {
+            let rowBody = normalizeOptionText(row.bodyText)
+            let rowFull = normalizeOptionText(row.fullText)
+            let rowBadge = normalizeOptionLabel(row.badgeLabel ?? "")
+
+            var textSim = 0.0
+            if !targetText.isEmpty {
+                textSim = max(
+                    fuzzyTextSimilarity(targetText, rowBody),
+                    fuzzyTextSimilarity(targetText, rowFull)
+                )
+            }
+
+            var labelBonus = 0.0
+            if !targetLabel.isEmpty && !rowBadge.isEmpty {
+                labelBonus = (targetLabel == rowBadge) ? 0.45 : -0.25
+            }
+
+            var rowIDBonus = 0.0
+            if let desiredID = answer.rowID, desiredID == row.id {
+                rowIDBonus = 0.15
+            }
+
+            var boxBonus = 0.0
+            if let visionBoxRect {
+                let iou = intersectionOverUnion(visionBoxRect, row.topLeftRect)
+                let yContains = visionBoxRect.minY <= row.topLeftRect.midY && row.topLeftRect.midY <= visionBoxRect.maxY
+                if iou > 0.08 || yContains {
+                    boxBonus = max(0.15, iou * 0.4)
+                }
+            }
+
+            // Discourage matching question headers / prompt questions unless text match is overwhelming.
+            var stemPenalty = 0.0
+            let trimmedFull = row.fullText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedFull.hasSuffix("?") && row.badgeLabel == nil && textSim < 0.90 {
+                stemPenalty -= 0.35
+            }
+            if row.id == 0 && rows.count >= 3 && row.badgeLabel == nil && textSim < 0.85 {
+                stemPenalty -= 0.25
+            }
+
+            let totalScore = textSim + labelBonus + rowIDBonus + boxBonus + stemPenalty
+
+            let hasStrongText = textSim >= 0.50
+            let hasExactBadge = !targetLabel.isEmpty && targetLabel == rowBadge
+                && (textSim >= 0.25 || row.bodyText.count <= 6 || targetText.isEmpty)
+            let hasBoxAlignedText = boxBonus > 0 && textSim >= 0.30
+
+            guard hasStrongText || hasExactBadge || hasBoxAlignedText else {
+                continue
+            }
+
+            if totalScore > bestScore {
+                bestScore = totalScore
+                bestRow = row
+            }
+        }
+
+        return bestRow
+    }
+
+    private static func highlightRect(for row: OCRVisualRow, fullRowHighlight: Bool) -> CGRect? {
+        let base = row.topLeftRect
+        guard base.width > 0, base.height > 0 else { return nil }
+
+        let minY = max(0.0, base.minY - verticalRowPadding)
+        let maxY = min(1.0, base.maxY + verticalRowPadding)
+        let height = max(0.0, maxY - minY)
+        guard height > 0 else { return nil }
+
+        if fullRowHighlight && !row.sharesRowWithSiblingColumn {
+            return CGRect(
+                x: fullRowMinX,
+                y: minY,
+                width: fullRowMaxX - fullRowMinX,
+                height: height
+            )
+        }
+
+        let minX = max(0.0, base.minX - columnHorizontalPadding)
+        let maxX = min(1.0, base.maxX + columnHorizontalPadding)
+        let width = max(0.0, maxX - minX)
+        guard width > 0 else { return nil }
+        return CGRect(x: minX, y: minY, width: width, height: height)
+    }
+
+    private static func formatDisplayChoice(label: String, text: String) -> String {
+        if !label.isEmpty && label.count <= 4 {
+            return label.uppercased()
+        }
+        if !text.isEmpty {
+            if text.count <= 26 {
+                return text
+            }
+            return String(text.prefix(23)) + "..."
+        }
+        return label
+    }
+
+    // MARK: - Normalization & Fuzzy String Similarity
+
+    nonisolated static func normalizeOptionLabel(_ raw: String) -> String {
+        raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "()[]{}.:"))
+            .uppercased()
+    }
+
+    nonisolated static func normalizeOptionText(_ raw: String) -> String {
+        var text = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+
+        // Strip leading option badge if caller passed e.g. "B) Runtime error".
+        let badgePrefixPattern = #"^(?:\(?[a-h1-8]\)|\[[a-h1-8]\]|[a-h1-8][.):])\s+"#
+        if let regex = try? NSRegularExpression(pattern: badgePrefixPattern),
+           let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)),
+           let range = Range(match.range, in: text) {
+            text.removeSubrange(range)
+        }
+
+        return text
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+            .trimmingCharacters(in: CharacterSet(charactersIn: ".,;:\"'"))
+    }
+
+    nonisolated static func fuzzyTextSimilarity(_ lhs: String, _ rhs: String) -> Double {
+        let a = lhs.trimmingCharacters(in: .whitespacesAndNewlines)
+        let b = rhs.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !a.isEmpty, !b.isEmpty else { return 0.0 }
+        if a == b { return 1.0 }
+
+        var score = 0.0
+
+        // Substring containment (useful for multi-line wrapped options or truncated snippets).
+        if min(a.count, b.count) >= 4 && (a.contains(b) || b.contains(a)) {
+            let ratio = Double(min(a.count, b.count)) / Double(max(a.count, b.count))
+            score = max(score, 0.78 + 0.20 * ratio)
+        }
+
+        // Token Jaccard similarity.
+        let tokensA = Set(a.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+        let tokensB = Set(b.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+        if !tokensA.isEmpty && !tokensB.isEmpty {
+            let inter = tokensA.intersection(tokensB).count
+            let union = tokensA.union(tokensB).count
+            if union > 0 {
+                score = max(score, Double(inter) / Double(union))
+            }
+        }
+
+        // Character bigram Dice coefficient (handles OCR typos like 0/O, l/1, rn/m).
+        score = max(score, diceBigramSimilarity(a, b))
+
+        // Levenshtein edit similarity for short strings (e.g. numbers, "True", "O(n)").
+        if max(a.count, b.count) <= 64 {
+            score = max(score, levenshteinSimilarity(a, b))
+        }
+
+        return min(max(score, 0.0), 1.0)
+    }
+
+    private nonisolated static func diceBigramSimilarity(_ a: String, _ b: String) -> Double {
+        let charsA = Array(a)
+        let charsB = Array(b)
+        guard charsA.count >= 2, charsB.count >= 2 else { return 0.0 }
+
+        var countsA: [String: Int] = [:]
+        for i in 0..<(charsA.count - 1) {
+            let bigram = String([charsA[i], charsA[i + 1]])
+            countsA[bigram, default: 0] += 1
+        }
+
+        var intersection = 0
+        for i in 0..<(charsB.count - 1) {
+            let bigram = String([charsB[i], charsB[i + 1]])
+            if let c = countsA[bigram], c > 0 {
+                countsA[bigram] = c - 1
+                intersection += 1
+            }
+        }
+        let total = (charsA.count - 1) + (charsB.count - 1)
+        return total > 0 ? (2.0 * Double(intersection) / Double(total)) : 0.0
+    }
+
+    private nonisolated static func levenshteinSimilarity(_ a: String, _ b: String) -> Double {
+        let s = Array(a)
+        let t = Array(b)
+        let m = s.count
+        let n = t.count
+        guard m > 0, n > 0 else { return 0.0 }
+
+        var prev = Array(0...n)
+        var curr = Array(repeating: 0, count: n + 1)
+
+        for i in 1...m {
+            curr[0] = i
+            for j in 1...n {
+                let cost = (s[i - 1] == t[j - 1]) ? 0 : 1
+                curr[j] = min(
+                    prev[j] + 1,
+                    curr[j - 1] + 1,
+                    prev[j - 1] + cost
+                )
+            }
+            swap(&prev, &curr)
+        }
+        let dist = prev[n]
+        return max(0.0, 1.0 - Double(dist) / Double(max(m, n)))
+    }
+
+    private nonisolated static func intersectionOverUnion(_ a: CGRect, _ b: CGRect) -> Double {
+        let inter = a.intersection(b)
+        guard !inter.isNull else { return 0.0 }
+        let interArea = Double(inter.width * inter.height)
+        let unionArea = Double(a.width * a.height + b.width * b.height) - interArea
+        guard unionArea > 0 else { return 0.0 }
+        return interArea / unionArea
+    }
+
+    nonisolated static func normalizedTopLeftRect(fromBox2D box: [Int]) -> CGRect? {
+        guard box.count == 4 else { return nil }
+        let y0 = clampUnit(Double(min(box[0], box[2])) / 1000.0)
+        let x0 = clampUnit(Double(min(box[1], box[3])) / 1000.0)
+        let y1 = clampUnit(Double(max(box[0], box[2])) / 1000.0)
+        let x1 = clampUnit(Double(max(box[1], box[3])) / 1000.0)
+        let width = x1 - x0
+        let height = y1 - y0
+        guard width > 0.002, height > 0.002 else { return nil }
+        return CGRect(x: x0, y: y0, width: width, height: height)
+    }
+
+    // MARK: - Legacy OCR Grouping & Coordinate Conversion (Fallback)
 
     static func buildTopLeftHighlightRects(
         from allLines: [OCRLine],
@@ -122,7 +459,6 @@ enum LLMClient {
             guard let unionVisionRect = unionRect(of: group.map(\.normalizedRect)) else {
                 return nil
             }
-            // Flip Y from Vision bottom-left origin to SwiftUI top-left origin.
             let flipped = CGRect(
                 x: clampUnit(unionVisionRect.minX),
                 y: clampUnit(1.0 - unionVisionRect.maxY),
@@ -163,7 +499,6 @@ enum LLMClient {
         let targetGroups = min(optionCount, matched.count)
         let allIDSet = Set(allLines.map(\.id))
 
-        // Step 1: Split on unselected OCR lines between matched lines or explicit option markers on new rows.
         var groups: [[OCRLine]] = [[matched[0]]]
         for index in 1..<matched.count {
             let prev = matched[index - 1]
@@ -181,7 +516,6 @@ enum LLMClient {
             }
         }
 
-        // Step 2: If adjacent selected cards lacked OCR option badges, split largest group at widest vertical gap.
         while groups.count < targetGroups {
             guard let splitCandidate = widestVerticalGapSplit(in: groups) else { break }
             let group = groups[splitCandidate.groupIndex]
@@ -190,7 +524,6 @@ enum LLMClient {
             groups.replaceSubrange(splitCandidate.groupIndex...splitCandidate.groupIndex, with: [left, right])
         }
 
-        // Step 3: If over-segmented, merge adjacent groups with smallest vertical gap and no unselected lines between.
         while groups.count > targetGroups {
             var bestMergeIndex: Int?
             var smallestScore = CGFloat.greatestFiniteMagnitude
@@ -226,7 +559,6 @@ enum LLMClient {
             for splitIndex in 1..<group.count {
                 let prev = group[splitIndex - 1].normalizedRect
                 let curr = group[splitIndex].normalizedRect
-                // In Vision bottom-left coords, vertical distance from prev bottom to curr top:
                 let gap = prev.minY - curr.maxY
                 if gap > widestGap {
                     widestGap = gap
@@ -285,24 +617,54 @@ enum LLMClient {
         }
     }
 
-    private static func extractJSONObjectString(from text: String) -> String {
-        var stripped = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if stripped.hasPrefix("```") {
-            let lines = stripped.components(separatedBy: .newlines)
-            if lines.count >= 2 {
-                stripped = lines.dropFirst().joined(separator: "\n")
-                if let closingRange = stripped.range(of: "```", options: .backwards) {
-                    stripped = String(stripped[..<closingRange.lowerBound])
+    nonisolated static func extractJSONObjectString(from text: String) -> String {
+        var working = text.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Strip markdown code block fences even if preceded by conversational preamble.
+        if let fenceStart = working.range(of: "```") {
+            let afterFence = working[fenceStart.upperBound...]
+            if let newlineIdx = afterFence.firstIndex(of: "\n") {
+                let bodyStart = afterFence.index(after: newlineIdx)
+                if let fenceEnd = working.range(of: "```", range: bodyStart..<working.endIndex) {
+                    working = String(working[bodyStart..<fenceEnd.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                } else {
+                    working = String(working[bodyStart...]).trimmingCharacters(in: .whitespacesAndNewlines)
                 }
-                stripped = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }
-        if let start = stripped.firstIndex(of: "{"),
-           let end = stripped.lastIndex(of: "}"),
-           start <= end {
-            return String(stripped[start...end])
+
+        // Scan for the first balanced JSON object `{ ... }`, ignoring braces inside string literals.
+        if let start = working.firstIndex(of: "{") {
+            var depth = 0
+            var inString = false
+            var escaped = false
+            var idx = start
+            while idx < working.endIndex {
+                let ch = working[idx]
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" && inString {
+                    escaped = true
+                } else if ch == "\"" {
+                    inString.toggle()
+                } else if !inString {
+                    if ch == "{" {
+                        depth += 1
+                    } else if ch == "}" {
+                        depth -= 1
+                        if depth == 0 {
+                            return String(working[start...idx])
+                        }
+                    }
+                }
+                idx = working.index(after: idx)
+            }
+
+            if let end = working.lastIndex(of: "}"), start <= end {
+                return String(working[start...end])
+            }
         }
-        return stripped
+        return working
     }
 
     // MARK: - Image Resizing & Encoding

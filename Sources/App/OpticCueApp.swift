@@ -8,7 +8,7 @@ private enum AppBrand {
     static let githubURL = URL(string: "https://github.com/AdityaY06/OpticCue")!
 
     static var version: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1.0"
     }
 }
 
@@ -25,9 +25,7 @@ struct OpticCueApp: App {
                 coordinator: appDelegate.coordinator
             )
         } label: {
-            Image(systemName: "viewfinder")
-                .renderingMode(.template)
-                .accessibilityLabel(AppBrand.name)
+            MenuBarIconLabel(appState: appDelegate.coordinator.appState)
         }
         .menuBarExtraStyle(.window)
 
@@ -39,6 +37,36 @@ struct OpticCueApp: App {
                 coordinator: appDelegate.coordinator
             )
         }
+    }
+}
+
+private struct MenuBarIconLabel: View {
+    @ObservedObject var appState: AppState
+
+    private var symbolName: String {
+        if appState.isAutomationRunning {
+            return "bolt.circle.fill"
+        }
+        if appState.isAutomationPaused {
+            return "pause.circle.fill"
+        }
+        return "viewfinder"
+    }
+
+    private var accessibilityText: String {
+        if appState.isAutomationRunning {
+            return "\(AppBrand.name) (Running)"
+        }
+        if appState.isAutomationPaused {
+            return "\(AppBrand.name) (Paused)"
+        }
+        return AppBrand.name
+    }
+
+    var body: some View {
+        Image(systemName: symbolName)
+            .renderingMode(.template)
+            .accessibilityLabel(accessibilityText)
     }
 }
 
@@ -66,6 +94,7 @@ final class AppCoordinator: ObservableObject {
 
     private var overlayController: OverlayWindowController?
     private var navController: NavWindowController?
+    private var onboardingController: OnboardingWindowController?
     private let hotkeyManager = HotkeyManager()
     private var captureTask: Task<Void, Never>?
     private var automationTask: Task<Void, Never>?
@@ -88,6 +117,9 @@ final class AppCoordinator: ObservableObject {
             },
             onStopAutomation: { [weak self] in
                 self?.stopAutomation(reason: "Automation stopped (⌘⇧K)")
+            },
+            onTogglePauseAutomation: { [weak self] in
+                self?.togglePauseResumeAutomation()
             }
         )
 
@@ -99,7 +131,21 @@ final class AppCoordinator: ObservableObject {
             self.enforceTierEntitlements()
             self.syncQuotaEngine()
             await self.refreshOpenRouterQuotas()
+
+            if !self.appState.didCompleteOnboarding {
+                self.showOnboardingTour()
+            }
         }
+    }
+
+    func showOnboardingTour() {
+        if onboardingController == nil {
+            onboardingController = OnboardingWindowController(
+                appState: appState,
+                coordinator: self
+            )
+        }
+        onboardingController?.show()
     }
 
     func activeQuotaSlots(includeAPIKeys: Bool = true) -> [LLMRouter.SlotCandidate] {
@@ -165,9 +211,11 @@ final class AppCoordinator: ObservableObject {
             let buffer = liveFrameBuffer
             Task { await buffer.stop() }
             appState.isAutomationRunning = false
+            appState.isAutomationPaused = false
+            appState.pausedReason = nil
             appState.assistanceMode = .highlighter
             appState.accessibilityBannerVisible = false
-            automationEngine.clearCalibration()
+            automationEngine.clearNavPlan()
             navController?.hideForArmedMode()
             return
         }
@@ -217,7 +265,11 @@ final class AppCoordinator: ObservableObject {
             hotkeyManager.removeEscapeKillSwitch()
             let buffer = liveFrameBuffer
             Task { await buffer.stop() }
+            automationEngine.clearNavPlan()
             appState.isAutomationRunning = false
+            appState.isAutomationPaused = false
+            appState.pausedReason = nil
+            appState.lastFailoverNotice = nil
             appState.automationProgressText = nil
             appState.lowConfidenceFlashActive = false
             ensureOverlay().show(mode: .setup)
@@ -262,7 +314,9 @@ final class AppCoordinator: ObservableObject {
 
                 startAutoModeSession(
                     assistanceMode: requestedMode,
-                    navTargetForCalibration: navTarget
+                    navTargetForCalibration: navTarget,
+                    isResuming: false,
+                    maxSteps: nil
                 )
             } else {
                 if !appState.refreshScreenRecordingPermission() {
@@ -286,6 +340,58 @@ final class AppCoordinator: ObservableObject {
         showOverlay(mode: nextMode)
     }
 
+    func togglePauseResumeAutomation() {
+        if appState.isAutomationRunning {
+            automationEngine.requestPause(appState: appState, reason: "Paused by user")
+            let buffer = liveFrameBuffer
+            Task { await buffer.stop() }
+            return
+        }
+
+        if appState.isAutomationPaused && appState.assistanceMode.isAutoMode {
+            guard appState.refreshScreenRecordingPermission(),
+                  appState.refreshAccessibilityPermission(),
+                  validateWaterfallCredentialsOrShowError()
+            else {
+                return
+            }
+            let navTarget = (automationEngine.cachedNavPlan == nil) ? ensureNavPanel().captureTarget : nil
+            ensureNavPanel().hideForArmedMode()
+            ensureOverlay().show(mode: .armed)
+            isOverlayVisible = true
+            startAutoModeSession(
+                assistanceMode: appState.assistanceMode,
+                navTargetForCalibration: navTarget,
+                isResuming: true,
+                maxSteps: nil
+            )
+        }
+    }
+
+    func stepOnceAutomation() {
+        guard !appState.isAutomationRunning else { return }
+        guard appState.assistanceMode.isAutoMode else { return }
+        guard appState.refreshScreenRecordingPermission(),
+              appState.refreshAccessibilityPermission(),
+              validateWaterfallCredentialsOrShowError()
+        else {
+            return
+        }
+
+        let isResuming = appState.isAutomationPaused && (automationEngine.cachedNavPlan != nil)
+        let navTarget = isResuming ? nil : ensureNavPanel().captureTarget
+        ensureNavPanel().hideForArmedMode()
+        ensureOverlay().show(mode: .armed)
+        isOverlayVisible = true
+
+        startAutoModeSession(
+            assistanceMode: appState.assistanceMode,
+            navTargetForCalibration: navTarget,
+            isResuming: isResuming,
+            maxSteps: 1
+        )
+    }
+
     func openScreenRecordingSettings() {
         ScreenCaptureService.openSystemSettings()
     }
@@ -300,7 +406,7 @@ final class AppCoordinator: ObservableObject {
     }
 
     func stopAutomation(reason: String = "Automation stopped") {
-        let wasRunning = (automationTask != nil) || appState.isAutomationRunning || appState.isCapturing
+        let wasActive = (automationTask != nil) || appState.isAutomationRunning || appState.isAutomationPaused || appState.isCapturing
         automationTask?.cancel()
         automationTask = nil
         captureTask?.cancel()
@@ -309,13 +415,18 @@ final class AppCoordinator: ObservableObject {
         let buffer = liveFrameBuffer
         Task { await buffer.stop() }
         automationEngine.cancelAmberFlash()
+        automationEngine.clearNavPlan()
         appState.isAutomationRunning = false
+        appState.isAutomationPaused = false
+        appState.pausedReason = nil
+        appState.lastFailoverNotice = nil
         appState.isCapturing = false
         appState.isLoading = false
         appState.isRetrying = false
         appState.automationProgressText = nil
         appState.lowConfidenceFlashActive = false
-        if wasRunning {
+        if wasActive {
+            DiagnosticLog.shared.record(reason)
             showTransientErrorPill("Stopped", status: reason)
         }
     }
@@ -331,8 +442,9 @@ final class AppCoordinator: ObservableObject {
         automationEngine.cancelAmberFlash()
         cancelDismissTimers()
         appState.isAutomationRunning = false
+        appState.isAutomationPaused = false
+        appState.pausedReason = nil
         appState.automationProgressText = nil
-        appState.lowConfidenceFlashActive = false
         appState.clearHighlight()
     }
 
@@ -378,10 +490,13 @@ final class AppCoordinator: ObservableObject {
             guard validateWaterfallCredentialsOrShowError() else {
                 return
             }
-            let navTarget = (automationEngine.cachedCalibration == nil) ? ensureNavPanel().captureTarget : nil
+            let isResuming = appState.isAutomationPaused && (automationEngine.cachedNavPlan != nil)
+            let navTarget = (automationEngine.cachedNavPlan == nil) ? ensureNavPanel().captureTarget : nil
             startAutoModeSession(
                 assistanceMode: appState.assistanceMode,
-                navTargetForCalibration: navTarget
+                navTargetForCalibration: navTarget,
+                isResuming: isResuming,
+                maxSteps: nil
             )
             return
         }
@@ -416,6 +531,7 @@ final class AppCoordinator: ObservableObject {
             assistanceMode: .highlighter,
             groundingMode: appState.groundingMode,
             fullRowHighlight: appState.fullRowHighlight,
+            enableLowConfidenceVerification: appState.accuracyPreset == .maxAccuracy,
             slots: waterfallSlots
         )
 
@@ -443,9 +559,9 @@ final class AppCoordinator: ObservableObject {
                 self.appState.lastCapture = captured
                 self.licenseManager.consumeFreeCaptureIfNeeded()
 
-                self.appState.statusMessage = routeConfig.groundingMode == .visionBox
-                    ? "Solving via \(enabledSlots[0].name)..."
-                    : "Running Vision OCR & solving..."
+                self.appState.statusMessage = routeConfig.groundingMode == .localOCR
+                    ? "Running Vision OCR & solving via \(enabledSlots[0].name)..."
+                    : "Solving via \(enabledSlots[0].name)..."
 
                 let result = try await LLMRouter.solveAndGround(
                     image: captured.cgImage,
@@ -461,7 +577,27 @@ final class AppCoordinator: ObservableObject {
                 guard !Task.isCancelled else { return }
 
                 self.appState.isRetrying = false
-                withAnimation(.easeOut(duration: 0.15)) {
+                self.appState.lastReasoning = result.reasoning
+                self.appState.lastAnswerSummary = result.optionsSummary
+                self.appState.lastConfidence = result.confidence
+                self.appState.lastLatencyMs = result.latencyMs
+                self.appState.lastFailoverNotice = result.failoverNotice
+                self.appState.lowConfidenceFlashActive = result.confidence < LLMRouter.lowConfidenceThreshold
+
+                self.appState.appendSessionEntry(
+                    AppState.SessionLogEntry(
+                        questionNumber: nil,
+                        questionSnippet: result.questionSnippet ?? "Highlighter Capture",
+                        pickedAnswers: result.optionsSummary ?? "—",
+                        reasoning: result.reasoning ?? "No reasoning provided",
+                        confidence: result.confidence,
+                        providerName: result.servedProviderName ?? self.appState.provider.shortName,
+                        modelName: result.servedModelName ?? self.appState.modelName,
+                        latencyMs: result.latencyMs ?? 0
+                    )
+                )
+
+                withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
                     self.appState.highlightRects = result.highlightRects
                     self.appState.answerBadgeText = result.badgeText
                 }
@@ -519,7 +655,9 @@ final class AppCoordinator: ObservableObject {
 
     private func startAutoModeSession(
         assistanceMode: AppState.AssistanceMode,
-        navTargetForCalibration: ScreenCaptureService.CaptureTarget?
+        navTargetForCalibration: ScreenCaptureService.CaptureTarget?,
+        isResuming: Bool,
+        maxSteps: Int?
     ) {
         cancelDismissTimers()
         automationTask?.cancel()
@@ -546,26 +684,80 @@ final class AppCoordinator: ObservableObject {
 
             self.navController?.hideForArmedMode()
 
-            if let navTargetForCalibration {
-                self.appState.statusMessage = "Calibrating NavFrame..."
-                self.appState.automationProgressText = "Calibrating NavFrame..."
-                do {
-                    let calibration = try await NavCalibrator.calibrate(
-                        target: navTargetForCalibration,
-                        totalQuestionsHint: self.appState.totalQuestionsOverride
-                    )
+            var startingQuestion = self.automationEngine.stateMachine.currentQuestionIndex
+            var questionProgress: NavCalibrator.QuestionProgress? = nil
+
+            if !isResuming {
+                startingQuestion = 1
+                if let questionTarget = self.overlayController?.captureTarget {
+                    self.appState.statusMessage = "Reading QuestionFrame header..."
+                    self.appState.automationProgressText = "Calibrating..."
+                    if let initialCapture = try? await ScreenCaptureService.capture(questionTarget),
+                       let initialLines = try? await VisionOCRService.recognizeLines(
+                           in: initialCapture.cgImage,
+                           recognitionLevel: .accurate,
+                           usesLanguageCorrection: false
+                       ) {
+                        let parsed = NavCalibrator.parseQuestionFrameProgress(from: initialLines)
+                        questionProgress = parsed
+                        if let current = parsed.currentQuestion, current >= 1 {
+                            startingQuestion = current
+                        }
+                    }
                     guard !Task.isCancelled else { return }
-                    self.automationEngine.updateCalibration(calibration)
-                } catch is CancellationError {
-                    return
-                } catch {
-                    // Proceed even if NavFrame had no text (allows single-question Auto mode).
-                    self.automationEngine.updateCalibration(nil)
+                }
+
+                if let navTargetForCalibration {
+                    self.appState.statusMessage = "Calibrating NavFrame..."
+                    self.appState.automationProgressText = "Calibrating NavFrame..."
+                    do {
+                        let plan = try await NavCalibrator.calibrate(
+                            target: navTargetForCalibration,
+                            manualTotalQuestions: self.appState.totalQuestionsOverride,
+                            questionFrameProgress: questionProgress
+                        )
+                        guard !Task.isCancelled else { return }
+                        self.automationEngine.updateNavPlan(plan)
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        let fallbackTotal = self.appState.totalQuestionsOverride ?? questionProgress?.totalQuestions
+                        let quartzRect = AccessibilityHelper.quartzRect(
+                            fromAppKitRect: navTargetForCalibration.screenRect,
+                            primaryDisplayHeight: navTargetForCalibration.primaryDisplayHeight
+                        )
+                        let center = AccessibilityHelper.quartzScreenPoint(
+                            forNormalizedTopLeftRect: CGRect(x: 0, y: 0, width: 1, height: 1),
+                            insideQuartzRect: quartzRect
+                        )
+                        self.automationEngine.updateNavPlan(
+                            NavCalibrator.NavPlan(
+                                mode: .directCenter(point: center),
+                                totalQuestions: fallbackTotal,
+                                calibratedAt: Date(),
+                                detectedNumbers: [],
+                                barPitchDX: nil,
+                                navBounds: quartzRect,
+                                fallbackNextPoint: center,
+                                inferredProgressTotal: nil,
+                                setupHelperText: "✓ Next button mode (will click center)",
+                                isValidSetupFraming: true
+                            )
+                        )
+                    }
                 }
             }
 
             if let questionTarget = self.overlayController?.captureTarget {
-                try? await self.liveFrameBuffer.start(target: questionTarget)
+                try? await self.liveFrameBuffer.start(
+                    target: questionTarget,
+                    targetProvider: { [weak self] in
+                        guard let self, let overlay = self.overlayController, overlay.isVisible else {
+                            return nil
+                        }
+                        return overlay.captureTarget
+                    }
+                )
                 if Task.isCancelled {
                     await self.liveFrameBuffer.stop()
                     return
@@ -573,7 +765,10 @@ final class AppCoordinator: ObservableObject {
             }
 
             await self.automationEngine.runLoop(
-                startingQuestion: 1,
+                startingQuestion: startingQuestion,
+                questionFrameTotal: questionProgress?.totalQuestions,
+                isResuming: isResuming,
+                maxSteps: maxSteps,
                 assistanceMode: assistanceMode,
                 appState: self.appState,
                 licenseManager: self.licenseManager,
@@ -717,9 +912,21 @@ final class AppCoordinator: ObservableObject {
         if let overlayController {
             return overlayController
         }
-        let controller = OverlayWindowController(appState: appState) { [weak self] in
-            self?.showOverlay(mode: .armed)
-        }
+        let controller = OverlayWindowController(
+            appState: appState,
+            onStartArmed: { [weak self] in
+                self?.showOverlay(mode: .armed)
+            },
+            onTogglePause: { [weak self] in
+                self?.togglePauseResumeAutomation()
+            },
+            onStepOnce: { [weak self] in
+                self?.stepOnceAutomation()
+            },
+            onStopAutomation: { [weak self] in
+                self?.stopAutomation(reason: "Automation stopped from HUD")
+            }
+        )
         self.overlayController = controller
         return controller
     }
@@ -745,6 +952,13 @@ private struct PopoverContentHeightKey: PreferenceKey {
     }
 }
 
+private enum PopoverDrawerTab: String, CaseIterable, Identifiable {
+    case controls
+    case sessionLog
+
+    var id: String { rawValue }
+}
+
 private struct MenuBarContentView: View {
     @ObservedObject var appState: AppState
     @ObservedObject var licenseManager: LicenseManager
@@ -752,211 +966,94 @@ private struct MenuBarContentView: View {
     @ObservedObject var coordinator: AppCoordinator
     @Environment(\.openSettings) private var openSettings
     @Environment(\.dismiss) private var dismiss
-    @State private var measuredContentHeight: CGFloat = 440
+    @State private var measuredContentHeight: CGFloat = 500
+    @State private var showQuickTips: Bool = false
+    @State private var selectedDrawer: PopoverDrawerTab = .controls
+    @State private var copiedSessionMarkdown = false
 
     private var isArmedActive: Bool {
         coordinator.isOverlayVisible && appState.mode == .armed
     }
 
     private var boundedPopoverHeight: CGFloat {
-        min(max(measuredContentHeight, 260), 520)
+        min(max(measuredContentHeight, 300), 600)
     }
 
     var body: some View {
         ScrollView(.vertical, showsIndicators: true) {
             VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                Label(AppBrand.name, systemImage: "viewfinder")
-                    .font(.headline)
-                Spacer()
-                PlanBadgeView(licenseManager: licenseManager)
-                Text(isArmedActive ? "Armed" : "Setup")
-                    .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(
-                        (isArmedActive ? Color.green : Color.cyan).opacity(0.18),
-                        in: Capsule()
+                HStack(spacing: 6) {
+                    Label(AppBrand.name, systemImage: "viewfinder")
+                        .font(.headline)
+                    Spacer()
+                    PlanBadgeView(licenseManager: licenseManager)
+                    Text(appState.isAutomationPaused ? "Paused" : (isArmedActive ? "Armed" : "Setup"))
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(
+                            (appState.isAutomationPaused ? Color.orange : (isArmedActive ? Color.green : Color.cyan)).opacity(0.18),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(appState.isAutomationPaused ? .orange : (isArmedActive ? .green : .cyan))
+                }
+
+                Picker("View", selection: $selectedDrawer) {
+                    Text("Controls").tag(PopoverDrawerTab.controls)
+                    Text("Session Log (\(appState.sessionLog.count))").tag(PopoverDrawerTab.sessionLog)
+                }
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+
+                if selectedDrawer == .sessionLog {
+                    SessionLogDrawerView(
+                        appState: appState,
+                        copiedFeedback: $copiedSessionMarkdown
                     )
-                    .foregroundStyle(isArmedActive ? .green : .cyan)
-            }
+                } else {
+                    controlsBody
+                }
 
-            if !appState.hasScreenRecordingPermission || appState.screenRecordingBannerVisible {
-                VStack(alignment: .leading, spacing: 6) {
-                    Label("Screen Recording Access Required", systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.orange)
+                Divider()
 
-                    Text("Grant Screen Recording permission in System Settings so \(AppBrand.name) can capture questions.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    Button("Open Screen Recording Settings") {
-                        coordinator.openScreenRecordingSettings()
+                HStack(spacing: 8) {
+                    MenuActionButton(title: "Quick Tour", systemImage: "sparkles.rectangle.stack") {
+                        dismiss()
+                        coordinator.showOnboardingTour()
                     }
-                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                    MenuActionButton(title: "Settings...", systemImage: "gearshape", shortcutHint: "⌘,") {
+                        dismiss()
+                        NSApp.activate()
+                        openSettings()
+                    }
+                    .keyboardShortcut(",", modifiers: .command)
                     .controlSize(.small)
                 }
-                .padding(8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .stroke(Color.orange.opacity(0.4), lineWidth: 1)
-                )
-            }
 
-            if (appState.assistanceMode.isAutoMode && !appState.hasAccessibilityPermission) || appState.accessibilityBannerVisible {
-                VStack(alignment: .leading, spacing: 6) {
-                    Label("Accessibility Access Required", systemImage: "hand.raised.fill")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.orange)
-
-                    Text("Grant Accessibility permission so \(AppBrand.name) can click answers and type into fields in Auto modes.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    HStack(spacing: 6) {
-                        Button("Request Access") {
-                            coordinator.requestAccessibilityPermission()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-
-                        Button("Open Settings") {
-                            coordinator.openAccessibilitySettings()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
+                MenuActionButton(title: "Quit \(AppBrand.name)", systemImage: "power", shortcutHint: "⌘Q") {
+                    NSApplication.shared.terminate(nil)
                 }
-                .padding(8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .stroke(Color.orange.opacity(0.4), lineWidth: 1)
-                )
+                .keyboardShortcut("q", modifiers: .command)
+
+                Divider()
+
+                CreditFooterView(appVersion: AppBrand.version)
             }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Picker("Mode", selection: Binding(
-                    get: { appState.assistanceMode },
-                    set: { coordinator.selectAssistanceMode($0) }
-                )) {
-                    ForEach(AppState.AssistanceMode.allCases) { mode in
-                        if mode.isAutoMode && !licenseManager.canUseAutoModes {
-                            Text("\(mode.displayName) (Pro)").tag(mode)
-                        } else {
-                            Text(mode.displayName).tag(mode)
-                        }
-                    }
+            .padding(12)
+            .frame(width: 356, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .background {
+                GeometryReader { proxy in
+                    Color.clear.preference(
+                        key: PopoverContentHeightKey.self,
+                        value: proxy.size.height
+                    )
                 }
-                .pickerStyle(.menu)
-                .controlSize(.small)
-            }
-
-            VStack(spacing: 4) {
-                MenuActionButton(title: "Setup Frame", systemImage: "rectangle.dashed") {
-                    coordinator.showOverlay(mode: .setup)
-                    dismiss()
-                }
-
-                MenuActionButton(
-                    title: isArmedActive ? "Stop Armed Mode" : "Start Armed Mode",
-                    systemImage: isArmedActive ? "stop.circle" : "play.circle"
-                ) {
-                    let hadPermission = appState.refreshScreenRecordingPermission()
-                    coordinator.toggleArmedMode()
-                    if isArmedActive || hadPermission {
-                        dismiss()
-                    }
-                }
-
-                if appState.isAutomationRunning {
-                    MenuActionButton(
-                        title: "Stop Automation",
-                        systemImage: "hand.raised.slash.fill",
-                        shortcutHint: "Esc / ⌘⇧K"
-                    ) {
-                        coordinator.stopAutomation(reason: "Automation stopped from menu")
-                    }
-                } else {
-                    MenuActionButton(
-                        title: appState.isCapturing ? "Capturing..." : "Capture Question",
-                        systemImage: "camera.viewfinder"
-                    ) {
-                        coordinator.captureQuestion()
-                        dismiss()
-                    }
-                    .disabled(appState.isCapturing || !isArmedActive || !licenseManager.canCaptureToday)
-                }
-
-                MenuActionButton(title: "Clear Highlight", systemImage: "xmark.circle") {
-                    coordinator.clearHighlight()
-                }
-            }
-
-            if licenseManager.tier == .free && !licenseManager.canCaptureToday {
-                HStack {
-                    Text("Daily free limit reached (5/5).")
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                    Spacer()
-                    Button("Upgrade") {
-                        licenseManager.openUpgradeCheckout()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.mini)
-                }
-            }
-
-            Divider()
-
-            APIFuelCardView(
-                quotaEngine: quotaEngine,
-                coordinator: coordinator
-            )
-
-            Divider()
-
-            Text(appState.statusMessage)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(2)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            MenuActionButton(title: "Settings...", systemImage: "gearshape", shortcutHint: "⌘,") {
-                dismiss()
-                NSApp.activate()
-                openSettings()
-            }
-            .keyboardShortcut(",", modifiers: .command)
-
-            MenuActionButton(title: "Quit \(AppBrand.name)", systemImage: "power", shortcutHint: "⌘Q") {
-                NSApplication.shared.terminate(nil)
-            }
-            .keyboardShortcut("q", modifiers: .command)
-
-            Divider()
-
-            CreditFooterView(appVersion: AppBrand.version)
-        }
-        .padding(12)
-        .frame(width: 340, alignment: .leading)
-        .fixedSize(horizontal: false, vertical: true)
-        .background {
-            GeometryReader { proxy in
-                Color.clear.preference(
-                    key: PopoverContentHeightKey.self,
-                    value: proxy.size.height
-                )
             }
         }
-        }
-        .frame(width: 340, height: boundedPopoverHeight)
+        .frame(width: 356, height: boundedPopoverHeight)
         .onPreferenceChange(PopoverContentHeightKey.self) { newHeight in
             let rounded = newHeight.rounded(.up)
             guard rounded > 0, abs(measuredContentHeight - rounded) > 0.5 else { return }
@@ -975,6 +1072,461 @@ private struct MenuBarContentView: View {
             licenseManager.refreshDailyCaptureCounter()
             quotaEngine.refreshExpiredResets()
             coordinator.syncQuotaEngine()
+        }
+    }
+
+    @ViewBuilder
+    private var controlsBody: some View {
+        PermissionHealthBar(
+            hasScreenRecording: appState.hasScreenRecordingPermission,
+            hasAccessibility: appState.hasAccessibilityPermission,
+            onOpenScreenRecording: { coordinator.openScreenRecordingSettings() },
+            onOpenAccessibility: { coordinator.openAccessibilitySettings() }
+        )
+
+        VStack(alignment: .leading, spacing: 4) {
+            Picker("Mode", selection: Binding(
+                get: { appState.assistanceMode },
+                set: { coordinator.selectAssistanceMode($0) }
+            )) {
+                ForEach(AppState.AssistanceMode.allCases) { mode in
+                    if mode.isAutoMode && !licenseManager.canUseAutoModes {
+                        Text("\(mode.displayName) (Pro)").tag(mode)
+                    } else {
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+            }
+            .pickerStyle(.menu)
+            .controlSize(.small)
+        }
+
+        VStack(spacing: 4) {
+            MenuActionButton(title: "Setup Frame", systemImage: "rectangle.dashed") {
+                coordinator.showOverlay(mode: .setup)
+                dismiss()
+            }
+
+            MenuActionButton(
+                title: isArmedActive ? "Stop Armed Mode" : "Start Armed Mode",
+                systemImage: isArmedActive ? "stop.circle" : "play.circle"
+            ) {
+                let hadPermission = appState.refreshScreenRecordingPermission()
+                coordinator.toggleArmedMode()
+                if isArmedActive || hadPermission {
+                    dismiss()
+                }
+            }
+
+            if appState.isAutomationRunning || appState.isAutomationPaused {
+                HStack(spacing: 6) {
+                    MenuActionButton(
+                        title: appState.isAutomationPaused ? "Resume" : "Pause",
+                        systemImage: appState.isAutomationPaused ? "play.fill" : "pause.fill",
+                        shortcutHint: "⌘⇧P"
+                    ) {
+                        coordinator.togglePauseResumeAutomation()
+                        if appState.isAutomationPaused {
+                            dismiss()
+                        }
+                    }
+
+                    if appState.isAutomationPaused {
+                        MenuActionButton(title: "Step 1", systemImage: "forward.frame.fill") {
+                            coordinator.stepOnceAutomation()
+                            dismiss()
+                        }
+                    }
+                }
+
+                MenuActionButton(
+                    title: "Stop Automation",
+                    systemImage: "hand.raised.slash.fill",
+                    shortcutHint: "Esc / ⌘⇧K"
+                ) {
+                    coordinator.stopAutomation(reason: "Automation stopped from menu")
+                }
+            } else {
+                if appState.assistanceMode.isAutoMode && licenseManager.canUseAutoModes {
+                    HStack(spacing: 6) {
+                        MenuActionButton(
+                            title: appState.isCapturing ? "Capturing..." : "Run Auto",
+                            systemImage: "bolt.fill"
+                        ) {
+                            coordinator.captureQuestion()
+                            dismiss()
+                        }
+                        .disabled(appState.isCapturing || !isArmedActive)
+
+                        MenuActionButton(title: "Step 1", systemImage: "forward.frame.fill") {
+                            coordinator.stepOnceAutomation()
+                            dismiss()
+                        }
+                        .disabled(appState.isCapturing || !appState.hasScreenRecordingPermission || !appState.hasAccessibilityPermission)
+                    }
+                } else {
+                    MenuActionButton(
+                        title: appState.isCapturing ? "Capturing..." : "Capture Question",
+                        systemImage: "camera.viewfinder"
+                    ) {
+                        coordinator.captureQuestion()
+                        dismiss()
+                    }
+                    .disabled(appState.isCapturing || !isArmedActive || !licenseManager.canCaptureToday)
+                }
+            }
+
+            MenuActionButton(title: "Clear Highlight", systemImage: "xmark.circle") {
+                coordinator.clearHighlight()
+            }
+        }
+
+        if licenseManager.tier == .free && !licenseManager.canCaptureToday {
+            HStack {
+                Text("Daily free limit reached (5/5).")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                Spacer()
+                Button("Upgrade") {
+                    licenseManager.openUpgradeCheckout()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+            }
+        }
+
+        if appState.answerBadgeText != nil || appState.lastReasoning != nil {
+            LastAnswerCardView(
+                badgeText: appState.answerBadgeText,
+                answerSummary: appState.lastAnswerSummary,
+                reasoning: appState.lastReasoning,
+                confidence: appState.lastConfidence,
+                latencyMs: appState.lastLatencyMs
+            )
+        }
+
+        QuickTipsCardView(isExpanded: $showQuickTips)
+
+        Divider()
+
+        APIFuelCardView(
+            quotaEngine: quotaEngine,
+            coordinator: coordinator
+        )
+
+        Divider()
+
+        Text(appState.statusMessage)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct SessionLogDrawerView: View {
+    @ObservedObject var appState: AppState
+    @Binding var copiedFeedback: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Button {
+                    let markdown = appState.sessionLogAsMarkdown()
+                    let pb = NSPasteboard.general
+                    pb.clearContents()
+                    pb.setString(markdown, forType: .string)
+                    copiedFeedback = true
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(1.8))
+                        copiedFeedback = false
+                    }
+                } label: {
+                    Label(
+                        copiedFeedback ? "Copied Markdown!" : "Copy as Markdown",
+                        systemImage: copiedFeedback ? "checkmark" : "doc.on.doc"
+                    )
+                    .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(appState.sessionLog.isEmpty)
+
+                Spacer()
+
+                Button("Clear Session", role: .destructive) {
+                    appState.clearSessionLog()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(appState.sessionLog.isEmpty)
+            }
+
+            if appState.sessionLog.isEmpty {
+                VStack(spacing: 6) {
+                    Image(systemName: "tray")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                    Text("No solved questions in memory yet.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("Solved items stay strictly in RAM for this session.")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 24)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 6) {
+                        ForEach(appState.sessionLog) { entry in
+                            SessionLogRowCard(entry: entry)
+                        }
+                    }
+                }
+                .frame(maxHeight: 280)
+            }
+        }
+    }
+}
+
+private struct SessionLogRowCard: View {
+    let entry: AppState.SessionLogEntry
+
+    private var isLowConf: Bool {
+        entry.confidence < LLMRouter.lowConfidenceThreshold
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                if let qNum = entry.questionNumber {
+                    Text("Q\(qNum)")
+                        .font(.caption2.monospacedDigit().weight(.bold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.accentColor.opacity(0.15), in: Capsule())
+                        .foregroundStyle(Color.accentColor)
+                }
+
+                Text(entry.pickedAnswers)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(isLowConf ? .orange : .green)
+                    .lineLimit(1)
+
+                Spacer()
+
+                let pct = Int((entry.confidence * 100).rounded())
+                Text("\(pct)%")
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(isLowConf ? .orange : .secondary)
+
+                Text("\(entry.latencyMs)ms")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.tertiary)
+            }
+
+            Text(entry.questionSnippet)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+
+            Text(entry.reasoning)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .help(entry.reasoning)
+
+            Text("\(entry.providerName) · \(AppState.friendlyModelDisplayName(entry.modelName))")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+        }
+        .padding(7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
+        .overlay(
+            RoundedRectangle(cornerRadius: 7)
+                .stroke((isLowConf ? Color.orange : Color.secondary).opacity(0.22), lineWidth: 1)
+        )
+    }
+}
+
+private struct PermissionHealthBar: View {
+    let hasScreenRecording: Bool
+    let hasAccessibility: Bool
+    let onOpenScreenRecording: () -> Void
+    let onOpenAccessibility: () -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            PermissionStatusPill(
+                title: "Screen Recording",
+                granted: hasScreenRecording,
+                onOpenSettings: onOpenScreenRecording
+            )
+            PermissionStatusPill(
+                title: "Accessibility",
+                granted: hasAccessibility,
+                onOpenSettings: onOpenAccessibility
+            )
+        }
+    }
+}
+
+private struct PermissionStatusPill: View {
+    let title: String
+    let granted: Bool
+    let onOpenSettings: () -> Void
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                .font(.caption2)
+                .foregroundStyle(granted ? .green : .orange)
+
+            Text(title)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(granted ? Color.primary : Color.orange)
+                .lineLimit(1)
+
+            if !granted {
+                Button("Open") {
+                    onOpenSettings()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+                .controlSize(.mini)
+            }
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background((granted ? Color.green : Color.orange).opacity(0.11), in: RoundedRectangle(cornerRadius: 7))
+        .overlay(
+            RoundedRectangle(cornerRadius: 7)
+                .stroke((granted ? Color.green : Color.orange).opacity(0.32), lineWidth: 1)
+        )
+    }
+}
+
+private struct LastAnswerCardView: View {
+    let badgeText: String?
+    let answerSummary: String?
+    let reasoning: String?
+    let confidence: Double
+    let latencyMs: Int?
+
+    private var tint: Color {
+        confidence < LLMRouter.lowConfidenceThreshold ? .orange : .green
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Label("Last Answer", systemImage: confidence < LLMRouter.lowConfidenceThreshold ? "exclamationmark.triangle.fill" : "lightbulb.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(tint)
+
+                Spacer()
+
+                if let latencyMs {
+                    Text("\(latencyMs)ms")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+
+                if let badgeText, !badgeText.isEmpty {
+                    Text(badgeText)
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(tint.opacity(0.15), in: Capsule())
+                        .foregroundStyle(tint)
+                } else if let answerSummary, !answerSummary.isEmpty {
+                    Text(answerSummary)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(tint)
+                        .lineLimit(1)
+                }
+            }
+
+            if let reasoning, !reasoning.isEmpty {
+                Text(reasoning)
+                    .font(.caption2)
+                    .foregroundStyle(confidence < LLMRouter.lowConfidenceThreshold ? tint : .secondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(reasoning)
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(tint.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(tint.opacity(0.28), lineWidth: 1)
+        )
+    }
+}
+
+private struct QuickTipsCardView: View {
+    @Binding var isExpanded: Bool
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $isExpanded) {
+            VStack(alignment: .leading, spacing: 6) {
+                QuickTipRow(
+                    number: "1",
+                    title: "QuestionFrame",
+                    detail: "Drag the green frame around the question, code, and choices (include 'QUESTION X OF Y' at top)."
+                )
+                QuickTipRow(
+                    number: "2",
+                    title: "NavFrame (Auto modes)",
+                    detail: "Span the full numbered bar (1..15) OR shrink tightly (≤110pt) over just the '>' button. Target dots preview live."
+                )
+                QuickTipRow(
+                    number: "3",
+                    title: "Start, Pause & Guard",
+                    detail: "Click Start or Step 1. OpticCue blocks Finish/Submit clicks automatically unless opted in. Press ⌘⇧P to pause or Esc to stop."
+                )
+            }
+            .padding(.top, 6)
+        } label: {
+            Label("Quick Tips", systemImage: "questionmark.circle")
+                .font(.caption.weight(.semibold))
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.secondary.opacity(0.18), lineWidth: 1)
+        )
+    }
+}
+
+private struct QuickTipRow: View {
+    let number: String
+    let title: String
+    let detail: String
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 6) {
+            Text(number)
+                .font(.caption2.weight(.bold))
+                .frame(width: 16, height: 16)
+                .background(Color.accentColor.opacity(0.18), in: Circle())
+                .foregroundStyle(Color.accentColor)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.caption2.weight(.semibold))
+                Text(detail)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 }
@@ -1195,6 +1747,277 @@ private struct CreditFooterView: View {
     }
 }
 
+private struct HelpTipButton: View {
+    let text: String
+    @State private var isPresented = false
+
+    var body: some View {
+        Button {
+            isPresented.toggle()
+        } label: {
+            Image(systemName: "questionmark.circle")
+                .foregroundStyle(.secondary)
+        }
+        .buttonStyle(.plain)
+        .popover(isPresented: $isPresented, arrowEdge: .trailing) {
+            Text(text)
+                .font(.caption)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(width: 260, alignment: .leading)
+                .padding(10)
+        }
+        .help(text)
+    }
+}
+
+// MARK: - First-Run Interactive Onboarding Sheet
+
+@MainActor
+private final class OnboardingWindowController {
+    private let window: NSWindow
+
+    init(appState: AppState, coordinator: AppCoordinator) {
+        let panel = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 540, height: 560),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        panel.title = "Welcome to OpticCue v\(AppBrand.version)"
+        panel.isReleasedWhenClosed = false
+        panel.level = .floating
+        panel.center()
+
+        let view = OnboardingView(
+            appState: appState,
+            coordinator: coordinator,
+            onFinish: { [weak panel] in
+                appState.didCompleteOnboarding = true
+                panel?.close()
+            },
+            onOpenFrames: { [weak panel] in
+                appState.didCompleteOnboarding = true
+                panel?.close()
+                coordinator.showOverlay(mode: .setup)
+            }
+        )
+        panel.contentView = NSHostingView(rootView: view)
+        self.window = panel
+    }
+
+    func show() {
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+}
+
+private struct OnboardingView: View {
+    @ObservedObject var appState: AppState
+    @ObservedObject var coordinator: AppCoordinator
+    var onFinish: () -> Void
+    var onOpenFrames: () -> Void
+
+    @State private var isTesting = false
+    @State private var testResult: LLMRouter.ConnectionTestResult?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: "viewfinder")
+                    .font(.title)
+                    .foregroundStyle(.green)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("OpticCue Quick Tour")
+                        .font(.title3.weight(.semibold))
+                    Text("3 quick steps to launch hands-free vision quiz solving.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+
+            // Card 1: Permissions
+            OnboardingCard(step: "1", title: "Grant macOS Permissions", systemImage: "checkmark.shield") {
+                HStack(spacing: 8) {
+                    PermissionStatusPill(
+                        title: "Screen Recording",
+                        granted: appState.hasScreenRecordingPermission,
+                        onOpenSettings: { coordinator.openScreenRecordingSettings() }
+                    )
+                    PermissionStatusPill(
+                        title: "Accessibility",
+                        granted: appState.hasAccessibilityPermission,
+                        onOpenSettings: { coordinator.openAccessibilitySettings() }
+                    )
+                }
+            }
+
+            // Card 2: API Key & Live Connection Check
+            OnboardingCard(step: "2", title: "Connect Your AI Model", systemImage: "sparkles") {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        SecureField("Paste Gemini / OpenAI / Groq API Key", text: $appState.apiKeyInput)
+                            .textFieldStyle(.roundedBorder)
+                        Button("Save") {
+                            appState.saveAPIKey()
+                            coordinator.syncQuotaEngine()
+                        }
+                        .buttonStyle(.bordered)
+                    }
+
+                    HStack(spacing: 8) {
+                        Button {
+                            runTest()
+                        } label: {
+                            Label(isTesting ? "Testing..." : "Test Connection", systemImage: "bolt.horizontal.circle")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(isTesting)
+
+                        if isTesting {
+                            ProgressView().controlSize(.small)
+                        } else if let testResult {
+                            Text(testResult.message)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(testResult.isSuccess ? .green : .red)
+                        } else {
+                            Text("Default: \(appState.modelName)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+
+            // Card 3: Frame Placement Visual Diagram
+            OnboardingCard(step: "3", title: "Position QuestionFrame & NavFrame", systemImage: "rectangle.dashed") {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Numbered Bar (1..15)")
+                                .font(.caption2.weight(.semibold))
+                            HStack(spacing: 3) {
+                                ForEach(1...6, id: \.self) { n in
+                                    Text("\(n)")
+                                        .font(.system(size: 8, weight: .bold))
+                                        .frame(width: 15, height: 15)
+                                        .background(Color.blue.opacity(0.25), in: Circle())
+                                }
+                                Text("… 15")
+                                    .font(.system(size: 8, weight: .semibold))
+                            }
+                            .padding(5)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 4)
+                                    .stroke(style: StrokeStyle(lineWidth: 1.5, dash: [3, 2]))
+                                    .foregroundStyle(.blue)
+                            )
+                            Text("Live dots confirm each circle")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Compact '>' Button")
+                                .font(.caption2.weight(.semibold))
+                            Text(">")
+                                .font(.caption.weight(.bold))
+                                .frame(width: 34, height: 22)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 4)
+                                        .stroke(style: StrokeStyle(lineWidth: 1.5, dash: [3, 2]))
+                                        .foregroundStyle(.blue)
+                                )
+                            Text("Shrink ≤110pt over '>' only")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Text("Keep Finish/Submit buttons outside NavFrame — OpticCue also guards against clicking them automatically.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            HStack {
+                Button("Skip for Now") {
+                    onFinish()
+                }
+                .buttonStyle(.bordered)
+
+                Spacer()
+
+                Button("Open Setup Frames") {
+                    onOpenFrames()
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(18)
+        .frame(width: 540)
+        .onAppear {
+            appState.refreshScreenRecordingPermission()
+            appState.refreshAccessibilityPermission()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            appState.refreshScreenRecordingPermission()
+            appState.refreshAccessibilityPermission()
+        }
+    }
+
+    private func runTest() {
+        isTesting = true
+        testResult = nil
+        let provider = appState.provider
+        let baseURL = appState.baseURL
+        let model = appState.modelName
+        let key = appState.currentAPIKey() ?? ""
+        Task { @MainActor in
+            testResult = await LLMRouter.testConnection(
+                provider: provider,
+                baseURL: baseURL,
+                modelName: model,
+                apiKey: key
+            )
+            isTesting = false
+        }
+    }
+}
+
+private struct OnboardingCard<Content: View>: View {
+    let step: String
+    let title: String
+    let systemImage: String
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text(step)
+                    .font(.caption2.weight(.bold))
+                    .frame(width: 18, height: 18)
+                    .background(Color.accentColor.opacity(0.2), in: Circle())
+                    .foregroundStyle(Color.accentColor)
+                Label(title, systemImage: systemImage)
+                    .font(.subheadline.weight(.semibold))
+            }
+            content()
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(Color.secondary.opacity(0.2), lineWidth: 1)
+        )
+    }
+}
+
+// MARK: - 4-Tab Settings Window
+
 private struct SettingsView: View {
     @ObservedObject var appState: AppState
     @ObservedObject var licenseManager: LicenseManager
@@ -1206,6 +2029,10 @@ private struct SettingsView: View {
     @State private var launchAtLogin = (SMAppService.mainApp.status == .enabled)
     @State private var loginItemNote: String? = nil
 
+    @State private var isTestingConnection = false
+    @State private var connectionTestResult: LLMRouter.ConnectionTestResult? = nil
+    @State private var copiedDiagnostics = false
+
     @State private var newPoolName = ""
     @State private var newPoolProvider: AppState.Provider = .groq
     @State private var newPoolBaseURL = AppState.Provider.groq.defaultBaseURL
@@ -1215,91 +2042,199 @@ private struct SettingsView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Form {
-                Section("License & Plan") {
-                    HStack {
-                        Text("Current Plan:")
-                        Spacer()
-                        PlanBadgeView(licenseManager: licenseManager)
+            TabView {
+                aiModelTab
+                    .tabItem {
+                        Label("AI & Model", systemImage: "sparkles")
                     }
 
+                automationTab
+                    .tabItem {
+                        Label("Automation", systemImage: "bolt.circle")
+                    }
+
+                apiPoolTab
+                    .tabItem {
+                        Label("API Pool", systemImage: "square.stack.3d.up")
+                    }
+
+                licenseHotkeysTab
+                    .tabItem {
+                        Label("License & Hotkeys", systemImage: "checkmark.seal")
+                    }
+            }
+            .padding(.top, 8)
+
+            Divider()
+
+            CreditFooterView(appVersion: AppBrand.version)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 10)
+        }
+        .frame(width: 560, height: 550)
+        .onAppear {
+            refreshSystemStatuses()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshSystemStatuses()
+        }
+    }
+
+    // MARK: - Tab 1: AI & Model
+
+    private var aiModelTab: some View {
+        Form {
+            Section("Accuracy Preset") {
+                Picker("Preset", selection: Binding(
+                    get: { appState.accuracyPreset },
+                    set: { newPreset in
+                        appState.applyAccuracyPreset(
+                            newPreset,
+                            allowMultiProviderPool: licenseManager.canUseMultiProviderPool
+                        )
+                        coordinator.syncQuotaEngine()
+                        connectionTestResult = nil
+                    }
+                )) {
+                    ForEach(AppState.AccuracyPreset.allCases) { preset in
+                        Text(preset.displayName).tag(preset)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                HStack {
+                    Text(appState.accuracyPreset.detailText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    Spacer()
+
+                    if appState.accuracyPreset == .ultraFast
+                        && appState.provider != .groq
+                        && licenseManager.canUseMultiProviderPool {
+                        Button("Use Groq Llama 4") {
+                            appState.applyGroqUltraFastPreset()
+                            coordinator.syncQuotaEngine()
+                            connectionTestResult = nil
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            }
+
+            Section("Provider & Endpoint") {
+                Picker("Provider", selection: Binding(
+                    get: { appState.provider },
+                    set: { newProvider in
+                        coordinator.selectProvider(newProvider)
+                        connectionTestResult = nil
+                    }
+                )) {
+                    ForEach(AppState.Provider.allCases) { provider in
+                        if provider != .gemini && !licenseManager.canUseMultiProviderPool {
+                            Text("\(provider.displayName) (Pro)").tag(provider)
+                        } else {
+                            Text(provider.displayName).tag(provider)
+                        }
+                    }
+                }
+
+                TextField("Base URL", text: $appState.baseURL, prompt: Text(appState.provider.defaultBaseURL))
+                    .textFieldStyle(.roundedBorder)
+
+                TextField("Model", text: $appState.modelName, prompt: Text(appState.provider.defaultModelName))
+                    .textFieldStyle(.roundedBorder)
+
+                TextField(
+                    "Fallback Model",
+                    text: $appState.fallbackModelName,
+                    prompt: Text(appState.provider.defaultFallbackModelName.isEmpty ? "Optional" : appState.provider.defaultFallbackModelName)
+                )
+                .textFieldStyle(.roundedBorder)
+
+                if appState.provider == .gemini {
                     TextField(
-                        "License Key",
-                        text: $licenseManager.licenseKeyInput,
-                        prompt: Text("Enter license key or OPTICCUE-M- master key")
+                        "Daily RPD Cap",
+                        value: Binding(
+                            get: { appState.primaryDailyRequestCap },
+                            set: { newValue in
+                                appState.primaryDailyRequestCap = max(1, newValue)
+                                coordinator.syncQuotaEngine()
+                            }
+                        ),
+                        format: .number
                     )
                     .textFieldStyle(.roundedBorder)
-                    .onSubmit {
-                        let trimmed = licenseManager.licenseKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !trimmed.isEmpty, !licenseManager.isProcessing else { return }
+                }
+            }
+
+            Section("API Key & Connection Check") {
+                SecureField("API Key", text: $appState.apiKeyInput, prompt: Text("Paste API key"))
+                    .textFieldStyle(.roundedBorder)
+
+                HStack(spacing: 8) {
+                    Label(
+                        appState.hasSavedAPIKey ? "API Key stored locally" : "No API key stored",
+                        systemImage: appState.hasSavedAPIKey ? "checkmark.shield.fill" : "key.slash"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(appState.hasSavedAPIKey ? .green : .secondary)
+
+                    Spacer()
+
+                    Button("Delete", role: .destructive) {
+                        appState.deleteAPIKey()
+                        coordinator.syncQuotaEngine()
+                        connectionTestResult = nil
+                    }
+                    .disabled(!appState.hasSavedAPIKey)
+
+                    Button("Save") {
+                        appState.saveAPIKey()
+                        coordinator.syncQuotaEngine()
                         Task {
-                            await licenseManager.activateEnteredKey()
-                            coordinator.enforceTierEntitlements()
+                            await coordinator.refreshOpenRouterQuotas()
                         }
                     }
-
-                    HStack {
-                        Button("Activate") {
-                            Task {
-                                await licenseManager.activateEnteredKey()
-                                coordinator.enforceTierEntitlements()
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(
-                            licenseManager.isProcessing
-                                || licenseManager.licenseKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        )
-
-                        Button("Deactivate", role: .destructive) {
-                            Task {
-                                await licenseManager.deactivate()
-                                coordinator.enforceTierEntitlements()
-                            }
-                        }
-                        .disabled(
-                            licenseManager.isProcessing
-                                || (licenseManager.tier == .free && !licenseManager.hasStoredLicense)
-                        )
-
-                        if licenseManager.isProcessing {
-                            ProgressView()
-                                .controlSize(.small)
-                        }
-
-                        Spacer()
-
-                        if licenseManager.tier == .free {
-                            Button("Upgrade to Pro") {
-                                licenseManager.openUpgradeCheckout()
-                            }
-                            .buttonStyle(.bordered)
-                        }
-                    }
-
-                    if !licenseManager.statusMessage.isEmpty {
-                        Text(licenseManager.statusMessage)
-                            .font(.caption)
-                            .foregroundStyle(licenseManager.statusIsError ? .red : .secondary)
-                    }
+                    .buttonStyle(.borderedProminent)
                 }
 
-                Section("General") {
-                    Toggle("Launch at Login", isOn: Binding(
-                        get: { launchAtLogin },
-                        set: { newValue in
-                            updateLaunchAtLogin(enabled: newValue)
-                        }
-                    ))
-
-                    if let loginItemNote {
-                        Text(loginItemNote)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                HStack(spacing: 10) {
+                    Button {
+                        runConnectionTest()
+                    } label: {
+                        Label(
+                            isTestingConnection ? "Testing..." : "Test Connection",
+                            systemImage: "bolt.horizontal.circle"
+                        )
                     }
-                }
+                    .buttonStyle(.bordered)
+                    .disabled(isTestingConnection)
 
-                Section("Provider & Grounding") {
+                    if isTestingConnection {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else if let result = connectionTestResult {
+                        Text(result.message)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(result.isSuccess ? .green : .red)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    Spacer()
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    // MARK: - Tab 2: Automation
+
+    private var automationTab: some View {
+        Form {
+            Section("Assistance & Grounding") {
+                HStack {
                     Picker("Mode", selection: Binding(
                         get: { appState.assistanceMode },
                         set: { coordinator.selectAssistanceMode($0) }
@@ -1312,110 +2247,112 @@ private struct SettingsView: View {
                             }
                         }
                     }
-
-                    Picker("Provider", selection: Binding(
-                        get: { appState.provider },
-                        set: { coordinator.selectProvider($0) }
-                    )) {
-                        ForEach(AppState.Provider.allCases) { provider in
-                            if provider != .gemini && !licenseManager.canUseMultiProviderPool {
-                                Text("\(provider.displayName) (Pro)").tag(provider)
-                            } else {
-                                Text(provider.displayName).tag(provider)
-                            }
-                        }
-                    }
-
-                    TextField("Base URL", text: $appState.baseURL, prompt: Text(appState.provider.defaultBaseURL))
-                        .textFieldStyle(.roundedBorder)
-
-                    TextField("Model", text: $appState.modelName, prompt: Text(appState.provider.defaultModelName))
-                        .textFieldStyle(.roundedBorder)
-
-                    TextField(
-                        "Fallback Model",
-                        text: $appState.fallbackModelName,
-                        prompt: Text("gemini-2.5-flash-lite (optional)")
+                    HelpTipButton(
+                        text: "Choose Highlighter to preview answers only, or Auto-MCQ, Auto-Input, and AutoPilot to click, type, and advance automatically."
                     )
-                    .textFieldStyle(.roundedBorder)
+                }
 
-                    if appState.provider == .gemini {
-                        TextField(
-                            "Daily RPD Cap",
-                            value: Binding(
-                                get: { appState.primaryDailyRequestCap },
-                                set: { newValue in
-                                    appState.primaryDailyRequestCap = max(1, newValue)
-                                    coordinator.syncQuotaEngine()
-                                }
-                            ),
-                            format: .number
-                        )
-                        .textFieldStyle(.roundedBorder)
-                    }
-
+                HStack {
                     Picker("Grounding Mode", selection: $appState.groundingMode) {
                         ForEach(AppState.GroundingMode.allCases) { mode in
                             Text(mode.displayName).tag(mode)
                         }
                     }
+                    HelpTipButton(
+                        text: "Auto sends both a high-resolution crop and clean OCR rows for top accuracy; Vision Box relies on visual boxes and Local OCR sends text only."
+                    )
+                }
 
+                HStack {
                     Toggle("Full-Row Highlight", isOn: $appState.fullRowHighlight)
+                    Spacer()
+                    HelpTipButton(
+                        text: "Expands single-column answer highlights across the entire row width so clicks land reliably even beside small radio circles."
+                    )
+                }
+            }
 
+            Section("Navigation, Safety & Typing") {
+                HStack {
                     TextField(
                         "Total Questions",
                         text: $appState.totalQuestionsOverrideText,
-                        prompt: Text("Auto-detected from NavFrame")
+                        prompt: Text("Auto-detected from frame or continuous")
                     )
                     .textFieldStyle(.roundedBorder)
-
-                    Toggle("Simulate Keystrokes (20ms)", isOn: $appState.simulateKeystrokes)
+                    HelpTipButton(
+                        text: "Optional manual limit; leave blank to auto-detect from QuestionFrame, the numbered bar, or continue until the page stops changing."
+                    )
                 }
 
-                Section("API Key") {
-                    SecureField("API Key", text: $appState.apiKeyInput, prompt: Text("Paste API key"))
-                        .textFieldStyle(.roundedBorder)
+                HStack {
+                    Toggle("Simulate Keystrokes (20ms)", isOn: $appState.simulateKeystrokes)
+                    Spacer()
+                    HelpTipButton(
+                        text: "Types short-answer text character by character instead of pasting, helpful on quiz sites that block clipboard paste."
+                    )
+                }
 
-                    HStack {
-                        Label(
-                            appState.hasSavedAPIKey ? "API Key stored locally on this Mac" : "No API key stored",
-                            systemImage: appState.hasSavedAPIKey ? "checkmark.shield.fill" : "key.slash"
-                        )
-                        .font(.caption)
-                        .foregroundStyle(appState.hasSavedAPIKey ? .green : .secondary)
+                HStack {
+                    Toggle("Allow Submit / Finish Clicks", isOn: $appState.allowSubmitClicks)
+                    Spacer()
+                    HelpTipButton(
+                        text: "Off by default for safety: OpticCue pauses if any click lands within 40pt of Finish, Submit, End Exam, End Test, Sign out, Reset, or Clear."
+                    )
+                }
+            }
 
-                        Spacer()
-
-                        Button("Delete", role: .destructive) {
-                            appState.deleteAPIKey()
-                            coordinator.syncQuotaEngine()
-                        }
-                        .disabled(!appState.hasSavedAPIKey)
-
-                        Button("Save") {
-                            appState.saveAPIKey()
-                            coordinator.syncQuotaEngine()
-                            Task {
-                                await coordinator.refreshOpenRouterQuotas()
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
+            Section("Startup") {
+                Toggle("Launch at Login", isOn: Binding(
+                    get: { launchAtLogin },
+                    set: { newValue in
+                        updateLaunchAtLogin(enabled: newValue)
                     }
+                ))
 
-                    Text(appState.statusMessage)
+                if let loginItemNote {
+                    Text(loginItemNote)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+            }
+        }
+        .formStyle(.grouped)
+    }
 
-                Section("Multi-Provider API Pool (Waterfall · Max \(AppState.maxPoolSlots))") {
-                    if licenseManager.canUseMultiProviderPool {
-                        if appState.apiPool.isEmpty {
-                            Text("No API waterfall slots configured yet.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            ForEach(Array(appState.apiPool.enumerated()), id: \.element.id) { index, profile in
+    // MARK: - Tab 3: API Pool
+
+    private var apiPoolTab: some View {
+        Form {
+            Section("Waterfall Pool (Drag or Reorder · Max \(AppState.maxPoolSlots))") {
+                if licenseManager.canUseMultiProviderPool {
+                    if appState.apiPool.isEmpty {
+                        Text("No API waterfall slots configured yet.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(Array(appState.apiPool.enumerated()), id: \.element.id) { index, profile in
+                            let slotState = quotaEngine.entriesBySlotID[profile.id]
+                            let slotCandidate = LLMRouter.SlotCandidate(
+                                id: profile.id,
+                                name: profile.name,
+                                provider: profile.provider,
+                                baseURL: profile.baseURL,
+                                modelName: profile.modelName,
+                                fallbackModelName: "",
+                                apiKey: "",
+                                isEnabled: profile.isEnabled,
+                                dailyRequestCap: profile.dailyRequestCap
+                            )
+                            let fuelRow = quotaEngine.fuelSummary(for: [slotCandidate]).rows.first
+
+                            VStack(alignment: .leading, spacing: 6) {
                                 HStack(alignment: .center, spacing: 8) {
+                                    Image(systemName: "line.3.horizontal")
+                                        .font(.caption)
+                                        .foregroundStyle(.tertiary)
+                                        .help("Drag to reorder slot priority")
+
                                     Text("#\(index + 1)")
                                         .font(.caption.monospacedDigit().weight(.semibold))
                                         .foregroundStyle(.secondary)
@@ -1438,11 +2375,7 @@ private struct SettingsView: View {
                                         Text("\(profile.provider.shortName) · \(profile.modelName)")
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
-                                        if let ledger = quotaEngine.entriesBySlotID[profile.id] {
-                                            Text(slotLedgerSummary(ledger))
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
-                                        }
+                                            .lineLimit(1)
                                     }
 
                                     Spacer()
@@ -1465,7 +2398,7 @@ private struct SettingsView: View {
                                         )
                                         .textFieldStyle(.roundedBorder)
                                         .frame(width: 62)
-                                        .help("Daily RPD cap for this key")
+                                        .help("Daily RPD cap for this slot")
                                     }
 
                                     Button {
@@ -1494,141 +2427,351 @@ private struct SettingsView: View {
                                     }
                                     .buttonStyle(.borderless)
                                 }
-                            }
-                        }
 
-                        if appState.apiPool.count < AppState.maxPoolSlots {
-                            VStack(alignment: .leading, spacing: 6) {
-                                TextField("Label", text: $newPoolName, prompt: Text("Slot Label (e.g. Groq Backup)"))
-                                    .textFieldStyle(.roundedBorder)
-                                Picker("Pool Provider", selection: $newPoolProvider) {
-                                    ForEach(AppState.Provider.allCases) { provider in
-                                        Text(provider.displayName).tag(provider)
-                                    }
-                                }
-                                .onChange(of: newPoolProvider) { oldValue, newValue in
-                                    if newPoolBaseURL.isEmpty || newPoolBaseURL == oldValue.defaultBaseURL {
-                                        newPoolBaseURL = newValue.defaultBaseURL
-                                    }
-                                    if newPoolModel.isEmpty || newPoolModel == oldValue.defaultModelName {
-                                        newPoolModel = newValue.defaultModelName
-                                    }
-                                    if newValue == .gemini {
-                                        if newPoolDailyCapText.isEmpty {
-                                            newPoolDailyCapText = "1500"
+                                if let fuelRow {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        HStack {
+                                            Text(fuelRow.detailText)
+                                                .font(.caption2)
+                                                .foregroundStyle(fuelRow.isExhausted ? .red : .secondary)
+                                            Spacer()
+                                            if let ledger = slotState {
+                                                Text(slotLedgerSummary(ledger))
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.tertiary)
+                                            }
                                         }
-                                    } else if newPoolDailyCapText == "1500" {
-                                        newPoolDailyCapText = ""
+                                        if let fraction = fuelRow.progressFraction {
+                                            FuelProgressBar(
+                                                fraction: fraction,
+                                                isCoolingDown: fuelRow.isCoolingDown,
+                                                isExhausted: fuelRow.isExhausted
+                                            )
+                                        }
                                     }
+                                    .padding(.leading, 30)
                                 }
-                                TextField("Pool Base URL", text: $newPoolBaseURL)
-                                    .textFieldStyle(.roundedBorder)
-                                TextField("Pool Model", text: $newPoolModel)
-                                    .textFieldStyle(.roundedBorder)
-                                TextField(
-                                    "Daily RPD Cap (optional)",
-                                    text: $newPoolDailyCapText,
-                                    prompt: Text(newPoolProvider == .gemini ? "1500" : "Auto from server")
-                                )
-                                .textFieldStyle(.roundedBorder)
-                                SecureField("Pool API Key", text: $newPoolAPIKey, prompt: Text("Paste API key (blank for localhost)"))
-                                    .textFieldStyle(.roundedBorder)
-                                Button("Add to Waterfall (\(appState.apiPool.count)/\(AppState.maxPoolSlots))") {
-                                    let cap = Int(newPoolDailyCapText.trimmingCharacters(in: .whitespacesAndNewlines))
-                                    appState.addPoolProfile(
-                                        name: newPoolName,
-                                        provider: newPoolProvider,
-                                        baseURL: newPoolBaseURL,
-                                        modelName: newPoolModel,
-                                        apiKey: newPoolAPIKey,
-                                        dailyRequestCap: cap
-                                    )
-                                    coordinator.syncQuotaEngine()
-                                    Task {
-                                        await coordinator.refreshOpenRouterQuotas()
-                                    }
-                                    newPoolName = ""
-                                    newPoolAPIKey = ""
-                                }
-                                .disabled(newPoolModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             }
-                        } else {
-                            Text("Maximum of \(AppState.maxPoolSlots) waterfall slots configured.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            .padding(.vertical, 3)
+                            .draggable(profile.id.uuidString)
+                            .dropDestination(for: String.self) { items, _ in
+                                guard let first = items.first,
+                                      let draggedID = UUID(uuidString: first)
+                                else { return false }
+                                appState.movePoolSlot(fromID: draggedID, toID: profile.id)
+                                coordinator.syncQuotaEngine()
+                                return true
+                            }
                         }
-                    } else {
-                        HStack {
-                            Label("Unlock 4-Slot Waterfall Pool with Pro", systemImage: "lock.fill")
+                    }
+                } else {
+                    HStack {
+                        Label("Unlock 4-Slot Waterfall Pool with Pro", systemImage: "lock.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Upgrade to Pro") {
+                            licenseManager.openUpgradeCheckout()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            }
+
+            if licenseManager.canUseMultiProviderPool {
+                Section("Quick-Add Presets & New Slot") {
+                    if appState.apiPool.count < AppState.maxPoolSlots {
+                        HStack(spacing: 6) {
+                            Text("Presets:")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                            Spacer()
-                            Button("Upgrade to Pro") {
-                                licenseManager.openUpgradeCheckout()
+                            Button("+ Gemini") {
+                                applyPoolPreset(.gemini)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            Button("+ Groq") {
+                                applyPoolPreset(.groq)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            Button("+ OpenRouter") {
+                                applyPoolPreset(.openRouter)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            Button("+ Ollama") {
+                                applyOllamaPoolPreset()
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                         }
-                    }
-                }
 
-                Section("Global Hotkeys") {
-                    KeyboardShortcuts.Recorder("Capture Question:", name: .captureQuestion)
-                    KeyboardShortcuts.Recorder("Clear Overlay:", name: .clearOverlay)
-                    KeyboardShortcuts.Recorder("Stop Automation:", name: .stopAutomation)
-                }
+                        TextField("Label", text: $newPoolName, prompt: Text("Slot Label (e.g. Groq Backup)"))
+                            .textFieldStyle(.roundedBorder)
 
-                Section("Accessibility") {
-                    HStack {
-                        Text("Permission:")
-                        Spacer()
-                        Text(hasAccessibilityPermission ? "Granted" : "Not Granted")
-                            .foregroundStyle(hasAccessibilityPermission ? .green : .orange)
-                    }
-                    HStack {
-                        Button("Request Access") {
-                            hasAccessibilityPermission = AccessibilityHelper.requestPermissionIfNeeded()
-                            appState.refreshAccessibilityPermission()
+                        Picker("Provider", selection: $newPoolProvider) {
+                            ForEach(AppState.Provider.allCases) { provider in
+                                Text(provider.displayName).tag(provider)
+                            }
                         }
-                        Button("Open Accessibility Settings") {
-                            AccessibilityHelper.openSystemSettings()
+                        .onChange(of: newPoolProvider) { oldValue, newValue in
+                            if newPoolBaseURL.isEmpty || newPoolBaseURL == oldValue.defaultBaseURL {
+                                newPoolBaseURL = newValue.defaultBaseURL
+                            }
+                            if newPoolModel.isEmpty || newPoolModel == oldValue.defaultModelName {
+                                newPoolModel = newValue.defaultModelName
+                            }
+                            if newValue == .gemini {
+                                if newPoolDailyCapText.isEmpty {
+                                    newPoolDailyCapText = "1500"
+                                }
+                            } else if newPoolDailyCapText == "1500" {
+                                newPoolDailyCapText = ""
+                            }
                         }
-                    }
-                }
 
-                Section("Screen Recording") {
-                    HStack {
-                        Text("Permission:")
-                        Spacer()
-                        Text(hasScreenPermission ? "Granted" : "Not Granted")
-                            .foregroundStyle(hasScreenPermission ? .green : .orange)
-                    }
-                    HStack {
-                        Button("Request Access") {
-                            hasScreenPermission = ScreenCaptureService.requestPermissionIfNeeded()
-                            appState.refreshScreenRecordingPermission()
+                        TextField("Base URL", text: $newPoolBaseURL)
+                            .textFieldStyle(.roundedBorder)
+
+                        TextField("Model", text: $newPoolModel)
+                            .textFieldStyle(.roundedBorder)
+
+                        TextField(
+                            "Daily RPD Cap (optional)",
+                            text: $newPoolDailyCapText,
+                            prompt: Text(newPoolProvider == .gemini ? "1500" : "Auto from server")
+                        )
+                        .textFieldStyle(.roundedBorder)
+
+                        SecureField("API Key", text: $newPoolAPIKey, prompt: Text("Paste API key (blank for localhost Ollama)"))
+                            .textFieldStyle(.roundedBorder)
+
+                        Button("Add to Waterfall (\(appState.apiPool.count)/\(AppState.maxPoolSlots))") {
+                            let cap = Int(newPoolDailyCapText.trimmingCharacters(in: .whitespacesAndNewlines))
+                            appState.addPoolProfile(
+                                name: newPoolName,
+                                provider: newPoolProvider,
+                                baseURL: newPoolBaseURL,
+                                modelName: newPoolModel,
+                                apiKey: newPoolAPIKey,
+                                dailyRequestCap: cap
+                            )
+                            coordinator.syncQuotaEngine()
+                            Task {
+                                await coordinator.refreshOpenRouterQuotas()
+                            }
+                            newPoolName = ""
+                            newPoolAPIKey = ""
                         }
-                        Button("Open Screen Recording Settings") {
-                            ScreenCaptureService.openSystemSettings()
-                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(newPoolModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    } else {
+                        Text("Maximum of \(AppState.maxPoolSlots) waterfall slots configured.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
-            .formStyle(.grouped)
+        }
+        .formStyle(.grouped)
+    }
 
-            Divider()
+    // MARK: - Tab 4: License & Hotkeys
 
-            CreditFooterView(appVersion: AppBrand.version)
-                .padding(.horizontal, 20)
-                .padding(.vertical, 12)
+    private var licenseHotkeysTab: some View {
+        Form {
+            Section("License & Plan") {
+                HStack {
+                    Text("Current Plan:")
+                    Spacer()
+                    PlanBadgeView(licenseManager: licenseManager)
+                }
+
+                TextField(
+                    "License Key",
+                    text: Binding(
+                        get: { licenseManager.licenseKeyInput },
+                        set: { newValue in
+                            licenseManager.licenseKeyInput = LicenseManager.sanitizeLicenseKey(newValue)
+                        }
+                    ),
+                    prompt: Text("Paste license key or OPTICCUE-M- master key")
+                )
+                .textFieldStyle(.roundedBorder)
+                .onSubmit {
+                    let sanitized = LicenseManager.sanitizeLicenseKey(licenseManager.licenseKeyInput)
+                    guard !sanitized.isEmpty, !licenseManager.isProcessing else { return }
+                    Task {
+                        await licenseManager.activateEnteredKey()
+                        coordinator.enforceTierEntitlements()
+                    }
+                }
+
+                HStack {
+                    Button("Activate") {
+                        Task {
+                            await licenseManager.activateEnteredKey()
+                            coordinator.enforceTierEntitlements()
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(
+                        licenseManager.isProcessing
+                            || LicenseManager.sanitizeLicenseKey(licenseManager.licenseKeyInput).isEmpty
+                    )
+
+                    Button("Deactivate", role: .destructive) {
+                        Task {
+                            await licenseManager.deactivate()
+                            coordinator.enforceTierEntitlements()
+                        }
+                    }
+                    .disabled(
+                        licenseManager.isProcessing
+                            || (licenseManager.tier == .free && !licenseManager.hasStoredLicense)
+                    )
+
+                    if licenseManager.isProcessing {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+
+                    Spacer()
+
+                    if licenseManager.tier == .free {
+                        Button("Upgrade to Pro") {
+                            licenseManager.openUpgradeCheckout()
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+
+                if !licenseManager.statusMessage.isEmpty {
+                    Text(licenseManager.statusMessage)
+                        .font(.caption)
+                        .foregroundStyle(licenseManager.statusIsError ? .red : .secondary)
+                }
+            }
+
+            Section("Global Hotkeys") {
+                KeyboardShortcuts.Recorder("Capture Question:", name: .captureQuestion)
+                KeyboardShortcuts.Recorder("Clear Overlay:", name: .clearOverlay)
+                KeyboardShortcuts.Recorder("Pause / Resume:", name: .togglePauseAutomation)
+                KeyboardShortcuts.Recorder("Stop Automation:", name: .stopAutomation)
+            }
+
+            Section("Permissions & Diagnostics") {
+                HStack {
+                    Label(
+                        "Screen Recording",
+                        systemImage: hasScreenPermission ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+                    )
+                    .foregroundStyle(hasScreenPermission ? .green : .orange)
+                    Spacer()
+                    Button("Request") {
+                        hasScreenPermission = ScreenCaptureService.requestPermissionIfNeeded()
+                        appState.refreshScreenRecordingPermission()
+                    }
+                    .controlSize(.small)
+                    Button("Open Settings") {
+                        ScreenCaptureService.openSystemSettings()
+                    }
+                    .controlSize(.small)
+                }
+
+                HStack {
+                    Label(
+                        "Accessibility",
+                        systemImage: hasAccessibilityPermission ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+                    )
+                    .foregroundStyle(hasAccessibilityPermission ? .green : .orange)
+                    Spacer()
+                    Button("Request") {
+                        hasAccessibilityPermission = AccessibilityHelper.requestPermissionIfNeeded()
+                        appState.refreshAccessibilityPermission()
+                    }
+                    .controlSize(.small)
+                    Button("Open Settings") {
+                        AccessibilityHelper.openSystemSettings()
+                    }
+                    .controlSize(.small)
+                }
+
+                HStack {
+                    Button {
+                        let report = DiagnosticLog.shared.buildSummaryReport(
+                            appState: appState,
+                            licenseManager: licenseManager
+                        )
+                        let pb = NSPasteboard.general
+                        pb.clearContents()
+                        pb.setString(report, forType: .string)
+                        copiedDiagnostics = true
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .seconds(1.8))
+                            copiedDiagnostics = false
+                        }
+                    } label: {
+                        Label(
+                            copiedDiagnostics ? "✓ Copied Diagnostic Summary" : "Copy Diagnostic Summary",
+                            systemImage: copiedDiagnostics ? "checkmark" : "stethoscope"
+                        )
+                    }
+                    .buttonStyle(.bordered)
+
+                    Spacer()
+
+                    Button("Open Quick Tour") {
+                        coordinator.showOnboardingTour()
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
         }
-        .frame(width: 490)
-        .onAppear {
-            refreshSystemStatuses()
+        .formStyle(.grouped)
+    }
+
+    // MARK: - Helpers
+
+    private func runConnectionTest() {
+        guard !isTestingConnection else { return }
+        isTestingConnection = true
+        connectionTestResult = nil
+
+        let provider = appState.provider
+        let baseURL = appState.baseURL
+        let model = appState.modelName
+        let key = appState.currentAPIKey() ?? ""
+
+        Task { @MainActor in
+            let result = await LLMRouter.testConnection(
+                provider: provider,
+                baseURL: baseURL,
+                modelName: model,
+                apiKey: key
+            )
+            connectionTestResult = result
+            isTestingConnection = false
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            refreshSystemStatuses()
-        }
+    }
+
+    private func applyPoolPreset(_ presetProvider: AppState.Provider) {
+        newPoolProvider = presetProvider
+        newPoolName = presetProvider.shortName
+        newPoolBaseURL = presetProvider.defaultBaseURL
+        newPoolModel = presetProvider.defaultModelName
+        newPoolDailyCapText = presetProvider.defaultDailyRequestCap.map(String.init) ?? ""
+    }
+
+    private func applyOllamaPoolPreset() {
+        newPoolProvider = .openAICompatible
+        newPoolName = "Ollama Local"
+        newPoolBaseURL = "http://localhost:11434/v1"
+        newPoolModel = "llama3.2-vision"
+        newPoolDailyCapText = ""
+        newPoolAPIKey = ""
     }
 
     private func refreshSystemStatuses() {
@@ -1691,8 +2834,20 @@ private struct SettingsView: View {
 final class OverlayWindowController {
     private let panel: OverlayPanel
 
-    init(appState: AppState, onStartArmed: (() -> Void)? = nil) {
-        self.panel = OverlayPanel(appState: appState, onStartArmed: onStartArmed)
+    init(
+        appState: AppState,
+        onStartArmed: (() -> Void)? = nil,
+        onTogglePause: (() -> Void)? = nil,
+        onStepOnce: (() -> Void)? = nil,
+        onStopAutomation: (() -> Void)? = nil
+    ) {
+        self.panel = OverlayPanel(
+            appState: appState,
+            onStartArmed: onStartArmed,
+            onTogglePause: onTogglePause,
+            onStepOnce: onStepOnce,
+            onStopAutomation: onStopAutomation
+        )
     }
 
     var isVisible: Bool {

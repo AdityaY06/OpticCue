@@ -7,6 +7,41 @@ final class AppState: ObservableObject {
         case armed
     }
 
+    enum AccuracyPreset: String, CaseIterable, Identifiable, Sendable {
+        case balanced
+        case maxAccuracy
+        case ultraFast
+        case custom
+
+        var id: String { rawValue }
+
+        var displayName: String {
+            switch self {
+            case .balanced:
+                return "Balanced"
+            case .maxAccuracy:
+                return "Max Accuracy"
+            case .ultraFast:
+                return "Ultra-Fast"
+            case .custom:
+                return "Custom"
+            }
+        }
+
+        var detailText: String {
+            switch self {
+            case .balanced:
+                return "Gemini 2.5 Flash (fallback: Gemini 2.5 Flash Lite)"
+            case .maxAccuracy:
+                return "Gemini 2.5 Pro (fallback: Gemini 2.5 Flash) for code & math"
+            case .ultraFast:
+                return "Gemini 2.5 Flash Lite or Groq Llama 4 Maverick / Scout"
+            case .custom:
+                return "Custom provider, endpoint, and model pairing"
+            }
+        }
+    }
+
     enum Provider: String, Codable, CaseIterable, Identifiable, Sendable {
         case gemini
         case groq
@@ -64,9 +99,9 @@ final class AppState: ObservableObject {
         var defaultModelName: String {
             switch self {
             case .gemini:
-                return "gemini-3.5-flash-lite"
+                return "gemini-2.5-flash"
             case .groq:
-                return "meta-llama/llama-4-scout-17b-16e-instruct"
+                return "meta-llama/llama-4-maverick-17b-128e-instruct"
             case .openRouter:
                 return "google/gemini-2.5-flash-lite"
             case .openAICompatible:
@@ -80,7 +115,9 @@ final class AppState: ObservableObject {
             switch self {
             case .gemini:
                 return "gemini-2.5-flash-lite"
-            case .groq, .openRouter, .openAICompatible, .anthropic:
+            case .groq:
+                return "meta-llama/llama-4-scout-17b-16e-instruct"
+            case .openRouter, .openAICompatible, .anthropic:
                 return ""
             }
         }
@@ -105,7 +142,7 @@ final class AppState: ObservableObject {
         var displayName: String {
             switch self {
             case .auto:
-                return "Auto"
+                return "Auto (Vision + OCR)"
             case .visionBox:
                 return "Vision Box"
             case .localOCR:
@@ -137,6 +174,43 @@ final class AppState: ObservableObject {
 
         var isAutoMode: Bool {
             self != .highlighter
+        }
+    }
+
+    struct SessionLogEntry: Identifiable, Sendable, Equatable {
+        let id: UUID
+        let timestamp: Date
+        let questionNumber: Int?
+        let questionSnippet: String
+        let pickedAnswers: String
+        let reasoning: String
+        let confidence: Double
+        let providerName: String
+        let modelName: String
+        let latencyMs: Int
+
+        init(
+            id: UUID = UUID(),
+            timestamp: Date = Date(),
+            questionNumber: Int?,
+            questionSnippet: String,
+            pickedAnswers: String,
+            reasoning: String,
+            confidence: Double,
+            providerName: String,
+            modelName: String,
+            latencyMs: Int
+        ) {
+            self.id = id
+            self.timestamp = timestamp
+            self.questionNumber = questionNumber
+            self.questionSnippet = questionSnippet
+            self.pickedAnswers = pickedAnswers
+            self.reasoning = reasoning
+            self.confidence = confidence
+            self.providerName = providerName
+            self.modelName = modelName
+            self.latencyMs = latencyMs
         }
     }
 
@@ -208,17 +282,26 @@ final class AppState: ObservableObject {
         static let baseURL = "opticcue.baseURL"
         static let modelName = "opticcue.modelName"
         static let fallbackModelName = "opticcue.fallbackModelName"
+        static let accuracyPreset = "opticcue.accuracyPreset"
         static let groundingMode = "opticcue.groundingMode"
         static let assistanceMode = "opticcue.assistanceMode"
         static let fullRowHighlight = "opticcue.fullRowHighlight"
         static let apiPool = "opticcue.apiPool"
         static let primaryDailyRequestCap = "opticcue.primaryDailyRequestCap"
         static let didSeedPrimarySlot = "opticcue.didSeedPrimarySlot"
+        static let didMigrateV210Defaults = "opticcue.didMigrateV210Defaults"
         static let totalQuestionsOverride = "opticcue.totalQuestionsOverride"
         static let simulateKeystrokes = "opticcue.simulateKeystrokes"
+        static let allowSubmitClicks = "opticcue.allowSubmitClicks"
+        static let didCompleteOnboarding = "opticcue.didCompleteOnboarding"
     }
 
+    private var isApplyingPreset = false
+
     @Published var mode: Mode = .setup
+    @AppStorage(DefaultsKey.accuracyPreset) var accuracyPreset: AccuracyPreset = .balanced {
+        willSet { objectWillChange.send() }
+    }
     @AppStorage(DefaultsKey.provider) var provider: Provider = .gemini {
         willSet {
             objectWillChange.send()
@@ -241,6 +324,9 @@ final class AppState: ObservableObject {
                 primaryDailyRequestCap = 1500
             }
             syncPrimarySlotFromSettings(createIfEmpty: false)
+            if !isApplyingPreset {
+                refreshDetectedPreset()
+            }
         }
     }
     @AppStorage(DefaultsKey.baseURL) var baseURL: String = Provider.gemini.defaultBaseURL {
@@ -249,19 +335,30 @@ final class AppState: ObservableObject {
         }
         didSet {
             syncPrimarySlotFromSettings(createIfEmpty: false)
+            if !isApplyingPreset {
+                refreshDetectedPreset()
+            }
         }
     }
-    @AppStorage(DefaultsKey.modelName) var modelName: String = "gemini-3.5-flash-lite" {
+    @AppStorage(DefaultsKey.modelName) var modelName: String = "gemini-2.5-flash" {
         willSet {
             objectWillChange.send()
         }
         didSet {
             syncPrimarySlotFromSettings(createIfEmpty: false)
+            if !isApplyingPreset {
+                refreshDetectedPreset()
+            }
         }
     }
     @AppStorage(DefaultsKey.fallbackModelName) var fallbackModelName: String = "gemini-2.5-flash-lite" {
         willSet {
             objectWillChange.send()
+        }
+        didSet {
+            if !isApplyingPreset {
+                refreshDetectedPreset()
+            }
         }
     }
     @AppStorage(DefaultsKey.primaryDailyRequestCap) var primaryDailyRequestCap: Int = 1500 {
@@ -297,6 +394,16 @@ final class AppState: ObservableObject {
             objectWillChange.send()
         }
     }
+    @AppStorage(DefaultsKey.allowSubmitClicks) var allowSubmitClicks: Bool = false {
+        willSet {
+            objectWillChange.send()
+        }
+    }
+    @AppStorage(DefaultsKey.didCompleteOnboarding) var didCompleteOnboarding: Bool = false {
+        willSet {
+            objectWillChange.send()
+        }
+    }
     @Published var apiPool: [APIPoolProfile] = []
     @Published var apiKeyInput: String = ""
     @Published private(set) var hasSavedAPIKey: Bool = false
@@ -304,14 +411,28 @@ final class AppState: ObservableObject {
     /// Normalized `[0, 1]` bounding boxes in top-left origin relative to the overlay frame.
     @Published var highlightRects: [CGRect] = []
     @Published var answerBadgeText: String? = nil
+    @Published var lastAnswerSummary: String? = nil
+    @Published var lastReasoning: String? = nil
+    @Published var lastConfidence: Double = 1.0
+    @Published var lastLatencyMs: Int? = nil
+    @Published var lastFailoverNotice: String? = nil
     @Published var errorBadgeText: String? = nil
     @Published var statusMessage: String = "Ready in Setup Mode"
     @Published var isLoading: Bool = false
     @Published var isRetrying: Bool = false
     @Published var isCapturing: Bool = false
     @Published var isAutomationRunning: Bool = false
+    @Published var isAutomationPaused: Bool = false
+    @Published var pausedReason: String? = nil
     @Published var automationProgressText: String? = nil
+    @Published var activeQuestionNumber: Int = 1
+    @Published var activeTotalQuestions: Int? = nil
+    @Published var activeModelDisplayName: String = "Gemini 2.5 Flash"
+    @Published var navPreviewBadgeText: String = "Tip: Shrink tightly around numbers 1..15 OR only around the '>' button"
+    @Published var navPreviewIsReady: Bool = false
+    @Published var navPreviewPlan: NavCalibrator.NavPlan? = nil
     @Published var lowConfidenceFlashActive: Bool = false
+    @Published var sessionLog: [SessionLogEntry] = []
     @Published var hasScreenRecordingPermission: Bool = ScreenCaptureService.hasPermission()
     @Published var screenRecordingBannerVisible: Bool = false
     @Published var hasAccessibilityPermission: Bool = AccessibilityHelper.isTrusted()
@@ -331,7 +452,143 @@ final class AppState: ObservableObject {
         self.hasScreenRecordingPermission = ScreenCaptureService.hasPermission()
         self.hasAccessibilityPermission = AccessibilityHelper.isTrusted()
         self.apiPool = Self.loadAPIPool()
+        migrateV210DefaultsIfNeeded()
         seedPrimarySlotIfNeeded()
+        refreshDetectedPreset()
+        self.activeModelDisplayName = Self.friendlyModelDisplayName(self.modelName)
+    }
+
+    func applyAccuracyPreset(_ preset: AccuracyPreset, allowMultiProviderPool: Bool) {
+        isApplyingPreset = true
+        defer {
+            isApplyingPreset = false
+            syncPrimarySlotFromSettings(createIfEmpty: false)
+        }
+
+        accuracyPreset = preset
+        switch preset {
+        case .balanced:
+            provider = .gemini
+            baseURL = Provider.gemini.defaultBaseURL
+            modelName = "gemini-2.5-flash"
+            fallbackModelName = "gemini-2.5-flash-lite"
+
+        case .maxAccuracy:
+            provider = .gemini
+            baseURL = Provider.gemini.defaultBaseURL
+            modelName = "gemini-2.5-pro"
+            fallbackModelName = "gemini-2.5-flash"
+
+        case .ultraFast:
+            if provider == .groq && allowMultiProviderPool {
+                baseURL = Provider.groq.defaultBaseURL
+                modelName = "meta-llama/llama-4-maverick-17b-128e-instruct"
+                fallbackModelName = "meta-llama/llama-4-scout-17b-16e-instruct"
+            } else {
+                provider = .gemini
+                baseURL = Provider.gemini.defaultBaseURL
+                modelName = "gemini-2.5-flash-lite"
+                fallbackModelName = "gemini-2.5-flash"
+            }
+
+        case .custom:
+            break
+        }
+        activeModelDisplayName = Self.friendlyModelDisplayName(modelName)
+    }
+
+    func applyGroqUltraFastPreset() {
+        isApplyingPreset = true
+        defer {
+            isApplyingPreset = false
+            syncPrimarySlotFromSettings(createIfEmpty: false)
+        }
+        provider = .groq
+        baseURL = Provider.groq.defaultBaseURL
+        modelName = "meta-llama/llama-4-maverick-17b-128e-instruct"
+        fallbackModelName = "meta-llama/llama-4-scout-17b-16e-instruct"
+        accuracyPreset = .ultraFast
+        activeModelDisplayName = Self.friendlyModelDisplayName(modelName)
+    }
+
+    private func refreshDetectedPreset() {
+        let model = modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallback = fallbackModelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let url = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if provider == .gemini && (url.isEmpty || url == Provider.gemini.defaultBaseURL) {
+            if model == "gemini-2.5-flash" && (fallback == "gemini-2.5-flash-lite" || fallback.isEmpty) {
+                accuracyPreset = .balanced
+                return
+            }
+            if model == "gemini-2.5-pro" && (fallback == "gemini-2.5-flash" || fallback.isEmpty) {
+                accuracyPreset = .maxAccuracy
+                return
+            }
+            if model == "gemini-2.5-flash-lite" && (fallback == "gemini-2.5-flash" || fallback.isEmpty) {
+                accuracyPreset = .ultraFast
+                return
+            }
+        } else if provider == .groq && (url.isEmpty || url == Provider.groq.defaultBaseURL) {
+            if model == "meta-llama/llama-4-maverick-17b-128e-instruct"
+                && (fallback == "meta-llama/llama-4-scout-17b-16e-instruct" || fallback.isEmpty) {
+                accuracyPreset = .ultraFast
+                return
+            }
+        }
+
+        if accuracyPreset != .custom {
+            accuracyPreset = .custom
+        }
+    }
+
+    private func migrateV210DefaultsIfNeeded() {
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: DefaultsKey.didMigrateV210Defaults) else { return }
+
+        if modelName.trimmingCharacters(in: .whitespacesAndNewlines) == "gemini-3.5-flash-lite"
+            || modelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            modelName = "gemini-2.5-flash"
+            if fallbackModelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                fallbackModelName = "gemini-2.5-flash-lite"
+            }
+            accuracyPreset = .balanced
+        }
+
+        var poolUpdated = false
+        for idx in apiPool.indices {
+            if apiPool[idx].provider == .gemini && apiPool[idx].modelName == "gemini-3.5-flash-lite" {
+                apiPool[idx].modelName = "gemini-2.5-flash"
+                poolUpdated = true
+            }
+        }
+        if poolUpdated {
+            saveAPIPool()
+        }
+
+        defaults.set(true, forKey: DefaultsKey.didMigrateV210Defaults)
+    }
+
+    nonisolated static func friendlyModelDisplayName(_ rawModel: String) -> String {
+        let trimmed = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "AI Model" }
+
+        let lower = trimmed.lowercased()
+        switch lower {
+        case "gemini-2.5-flash":
+            return "Gemini 2.5 Flash"
+        case "gemini-2.5-flash-lite":
+            return "Gemini 2.5 Flash Lite"
+        case "gemini-2.5-pro":
+            return "Gemini 2.5 Pro"
+        case "meta-llama/llama-4-maverick-17b-128e-instruct":
+            return "Llama 4 Maverick"
+        case "meta-llama/llama-4-scout-17b-16e-instruct":
+            return "Llama 4 Scout"
+        default:
+            let tail = trimmed.split(separator: "/").last.map(String.init) ?? trimmed
+            return tail
+        }
     }
 
     func addPoolProfile(
@@ -406,6 +663,18 @@ final class AppState: ObservableObject {
         saveAPIPool()
     }
 
+    func movePoolSlot(fromID draggedID: UUID, toID targetID: UUID) {
+        guard draggedID != targetID,
+              let fromIndex = apiPool.firstIndex(where: { $0.id == draggedID }),
+              let toIndex = apiPool.firstIndex(where: { $0.id == targetID })
+        else {
+            return
+        }
+        let item = apiPool.remove(at: fromIndex)
+        apiPool.insert(item, at: toIndex)
+        saveAPIPool()
+    }
+
     func updatePoolSlotDailyCap(id: UUID, cap: Int?) {
         guard let index = apiPool.firstIndex(where: { $0.id == id }) else { return }
         let normalized = cap.flatMap { $0 > 0 ? $0 : nil }
@@ -430,13 +699,16 @@ final class AppState: ObservableObject {
                 } else {
                     rawKey = KeychainStore.read(account: profile.keyAccount)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 }
+                let resolvedFallback = profile.usesDefaultAPIKey
+                    ? fallbackModelName
+                    : profile.provider.defaultFallbackModelName
                 return LLMRouter.SlotCandidate(
                     id: profile.id,
                     name: profile.name,
                     provider: profile.provider,
                     baseURL: profile.baseURL,
                     modelName: profile.modelName,
-                    fallbackModelName: profile.provider == .gemini ? fallbackModelName : "",
+                    fallbackModelName: resolvedFallback,
                     apiKey: rawKey,
                     isEnabled: profile.isEnabled,
                     dailyRequestCap: profile.dailyRequestCap
@@ -603,7 +875,52 @@ final class AppState: ObservableObject {
     func clearHighlight() {
         highlightRects = []
         answerBadgeText = nil
+        lastAnswerSummary = nil
+        lastReasoning = nil
         errorBadgeText = nil
+        lowConfidenceFlashActive = false
         statusMessage = "Highlight cleared"
+    }
+
+    func appendSessionEntry(_ entry: SessionLogEntry) {
+        sessionLog.insert(entry, at: 0)
+        if sessionLog.count > 200 {
+            sessionLog.removeLast(sessionLog.count - 200)
+        }
+    }
+
+    func clearSessionLog() {
+        sessionLog.removeAll()
+    }
+
+    func sessionLogAsMarkdown() -> String {
+        guard !sessionLog.isEmpty else {
+            return "# OpticCue Session Log\n\n_No questions recorded in this session._\n"
+        }
+        let ordered = sessionLog.reversed()
+        var lines = [
+            "# OpticCue Session Log",
+            "",
+            "| # | Question | Answer | Confidence | Reasoning | Model | Latency |",
+            "|---|---|---|---|---|---|---|"
+        ]
+        for (idx, item) in ordered.enumerated() {
+            let qLabel = item.questionNumber.map { "Q\($0)" } ?? "#\(idx + 1)"
+            let qSafe = escapeMarkdownCell(item.questionSnippet)
+            let aSafe = escapeMarkdownCell(item.pickedAnswers)
+            let rSafe = escapeMarkdownCell(item.reasoning)
+            let conf = "\(Int((item.confidence * 100).rounded()))%"
+            let model = escapeMarkdownCell("\(item.providerName) / \(item.modelName)")
+            let lat = "\(item.latencyMs)ms"
+            lines.append("| \(qLabel) | \(qSafe) | \(aSafe) | \(conf) | \(rSafe) | \(model) | \(lat) |")
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    private func escapeMarkdownCell(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "|", with: "\\|")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

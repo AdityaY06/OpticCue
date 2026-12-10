@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import CoreMedia
 import CoreVideo
@@ -35,9 +36,18 @@ final class LiveFrameBuffer: NSObject, SCStreamOutput, SCStreamDelegate, @unchec
         let pixelBuffer: CVPixelBuffer
     }
 
+    private struct ObserverBox: @unchecked Sendable {
+        let wakeObserver: NSObjectProtocol?
+        let screenObserver: NSObjectProtocol?
+    }
+
     private struct SessionState: @unchecked Sendable {
         var stream: SCStream?
         var geometry: StreamGeometry?
+        var targetProvider: (@MainActor @Sendable () -> ScreenCaptureService.CaptureTarget?)?
+        var fallbackTarget: ScreenCaptureService.CaptureTarget?
+        var observers: ObserverBox?
+        var isRestarting: Bool = false
     }
 
     private let frameLock = OSAllocatedUnfairLock<LatestFrameEntry?>(initialState: nil)
@@ -51,61 +61,41 @@ final class LiveFrameBuffer: NSObject, SCStreamOutput, SCStreamDelegate, @unchec
         sessionLock.withLock { $0.stream != nil }
     }
 
-    func start(target: ScreenCaptureService.CaptureTarget) async throws {
+    func start(
+        target: ScreenCaptureService.CaptureTarget,
+        targetProvider: (@MainActor @Sendable () -> ScreenCaptureService.CaptureTarget?)? = nil
+    ) async throws {
         await stop()
 
-        let setup = try await ScreenCaptureService.resolveStreamSetup(for: target)
-        try Task.checkCancellation()
-        let config = setup.configuration
-        config.minimumFrameInterval = CMTime(value: 1, timescale: 8) // 8 FPS cap
-        config.queueDepth = 3
-        config.showsCursor = false
-
-        let geometry = StreamGeometry(
-            screenRect: setup.screenRect,
-            displayLocalRect: setup.displayLocalRect,
-            scaleFactor: setup.scaleFactor
-        )
-
-        let stream = SCStream(filter: setup.filter, configuration: config, delegate: self)
-        try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: outputQueue)
-
-        let streamBox = StreamBox(stream: stream)
+        installLifecycleObservers()
         sessionLock.withLock { session in
-            session.stream = streamBox.stream
-            session.geometry = geometry
-        }
-        frameLock.withLock { $0 = nil }
-
-        do {
-            try await stream.startCapture()
-            try Task.checkCancellation()
-        } catch {
-            await stop()
-            if error is CancellationError {
-                throw error
-            }
-            throw ScreenCaptureService.CaptureError.captureFailed(error.localizedDescription)
+            session.targetProvider = targetProvider
+            session.fallbackTarget = target
         }
 
-        // Wait briefly for the initial frame to arrive in the ring buffer.
-        let deadline = ContinuousClock.now + .milliseconds(350)
-        while ContinuousClock.now < deadline {
-            if latestFrameSequence() != nil {
-                break
-            }
-            try? await Task.sleep(for: .milliseconds(15))
-        }
+        try await startStreamInternal(target: target)
     }
 
     func stop() async {
-        let streamBox: StreamBox? = sessionLock.withLock { session in
-            let current = session.stream.map { StreamBox(stream: $0) }
+        let (streamBox, observers): (StreamBox?, ObserverBox?) = sessionLock.withLock { session in
+            let currentStream = session.stream.map { StreamBox(stream: $0) }
+            let currentObservers = session.observers
             session.stream = nil
             session.geometry = nil
-            return current
+            session.targetProvider = nil
+            session.fallbackTarget = nil
+            session.observers = nil
+            session.isRestarting = false
+            return (currentStream, currentObservers)
         }
         frameLock.withLock { $0 = nil }
+
+        if let wakeObserver = observers?.wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
+        if let screenObserver = observers?.screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+        }
 
         if let streamToStop = streamBox?.stream {
             try? await streamToStop.stopCapture()
@@ -143,6 +133,135 @@ final class LiveFrameBuffer: NSObject, SCStreamOutput, SCStreamDelegate, @unchec
             return snapshot.capturedImage
         }
         return try await ScreenCaptureService.capture(fallbackTarget)
+    }
+
+    // MARK: - Internal Stream & Sleep/Display Recovery
+
+    private func startStreamInternal(target: ScreenCaptureService.CaptureTarget) async throws {
+        let setup = try await ScreenCaptureService.resolveStreamSetup(for: target)
+        try Task.checkCancellation()
+        let config = setup.configuration
+        config.minimumFrameInterval = CMTime(value: 1, timescale: 8) // 8 FPS cap during active automation
+        config.queueDepth = 3
+        config.showsCursor = false
+
+        let geometry = StreamGeometry(
+            screenRect: setup.screenRect,
+            displayLocalRect: setup.displayLocalRect,
+            scaleFactor: setup.scaleFactor
+        )
+
+        let stream = SCStream(filter: setup.filter, configuration: config, delegate: self)
+        try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: outputQueue)
+
+        let streamBox = StreamBox(stream: stream)
+        let oldStream: StreamBox? = sessionLock.withLock { session in
+            let previous = session.stream.map { StreamBox(stream: $0) }
+            session.stream = streamBox.stream
+            session.geometry = geometry
+            session.fallbackTarget = target
+            return previous
+        }
+        frameLock.withLock { $0 = nil }
+
+        if let previous = oldStream?.stream {
+            try? await previous.stopCapture()
+        }
+
+        do {
+            try await stream.startCapture()
+            try Task.checkCancellation()
+        } catch {
+            sessionLock.withLock { session in
+                if session.stream === streamBox.stream {
+                    session.stream = nil
+                    session.geometry = nil
+                }
+            }
+            if error is CancellationError {
+                throw error
+            }
+            throw ScreenCaptureService.CaptureError.captureFailed(error.localizedDescription)
+        }
+
+        // Wait briefly for the initial frame to arrive in the ring buffer.
+        let deadline = ContinuousClock.now + .milliseconds(350)
+        while ContinuousClock.now < deadline {
+            if latestFrameSequence() != nil {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+    }
+
+    private func installLifecycleObservers() {
+        let wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            Task {
+                await self.recoverStreamAfterSystemChange(reason: "wake")
+            }
+        }
+
+        let screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            Task {
+                await self.recoverStreamAfterSystemChange(reason: "display change")
+            }
+        }
+
+        let box = ObserverBox(wakeObserver: wakeObserver, screenObserver: screenObserver)
+        sessionLock.withLock { session in
+            if let oldWake = session.observers?.wakeObserver {
+                NSWorkspace.shared.notificationCenter.removeObserver(oldWake)
+            }
+            if let oldScreen = session.observers?.screenObserver {
+                NotificationCenter.default.removeObserver(oldScreen)
+            }
+            session.observers = box
+        }
+    }
+
+    private func recoverStreamAfterSystemChange(reason: String) async {
+        let stateInfo = sessionLock.withLock { session -> (shouldRecover: Bool, provider: (@MainActor @Sendable () -> ScreenCaptureService.CaptureTarget?)?, fallback: ScreenCaptureService.CaptureTarget?) in
+            guard session.observers != nil, !session.isRestarting else {
+                return (false, nil, nil)
+            }
+            session.isRestarting = true
+            return (true, session.targetProvider, session.fallbackTarget)
+        }
+        guard stateInfo.shouldRecover else { return }
+
+        defer {
+            sessionLock.withLock { $0.isRestarting = false }
+        }
+
+        // Brief settle after wake or display reconfiguration before probing SCShareableContent.
+        try? await Task.sleep(for: .milliseconds(250))
+
+        let refreshedTarget: ScreenCaptureService.CaptureTarget?
+        if let provider = stateInfo.provider {
+            refreshedTarget = await MainActor.run { provider() }
+        } else {
+            refreshedTarget = stateInfo.fallback
+        }
+
+        guard let refreshedTarget else { return }
+        do {
+            try await startStreamInternal(target: refreshedTarget)
+            await MainActor.run {
+                DiagnosticLog.shared.record("Recovered SCStream after \(reason)")
+            }
+        } catch {
+            // Will gracefully fall back to one-shot ScreenCaptureService.capture in AutomationEngine.
+        }
     }
 
     // MARK: - SCStreamOutput & SCStreamDelegate
@@ -193,12 +312,19 @@ final class LiveFrameBuffer: NSObject, SCStreamOutput, SCStreamDelegate, @unchec
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         let streamBox = StreamBox(stream: stream)
-        sessionLock.withLock { session in
+        let hadObservers = sessionLock.withLock { session -> Bool in
             if session.stream === streamBox.stream {
                 session.stream = nil
                 session.geometry = nil
             }
+            return session.observers != nil
         }
         frameLock.withLock { $0 = nil }
+
+        if hadObservers {
+            Task {
+                await recoverStreamAfterSystemChange(reason: "stream stop")
+            }
+        }
     }
 }

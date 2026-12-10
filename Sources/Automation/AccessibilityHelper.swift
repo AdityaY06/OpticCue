@@ -281,6 +281,39 @@ enum AccessibilityHelper {
         return CGPoint(x: x, y: y)
     }
 
+    /// Inspects the currently focused Accessibility element to determine whether it contains non-empty draft text
+    /// (distinct from placeholder text) before issuing `Cmd+A` + Backspace.
+    static func focusedElementHasNonEmptyDraftText() -> Bool {
+        guard isTrusted() else { return false }
+        let systemWide = AXUIElementCreateSystemWide()
+        guard let focused = copyElementAttribute(systemWide, attribute: kAXFocusedUIElementAttribute as CFString) else {
+            return false
+        }
+        if let charCount = copyIntAttribute(focused, attribute: kAXNumberOfCharactersAttribute as CFString) {
+            return charCount > 0
+        }
+        if let value = copyStringAttribute(focused, attribute: kAXValueAttribute as CFString) {
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return false }
+            if let placeholder = copyStringAttribute(focused, attribute: kAXPlaceholderValueAttribute as CFString),
+               trimmed == placeholder.trimmingCharacters(in: .whitespacesAndNewlines) {
+                return false
+            }
+            return true
+        }
+        return false
+    }
+
+    private static func copyIntAttribute(_ element: AXUIElement, attribute: CFString) -> Int? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success,
+              let num = value as? NSNumber
+        else {
+            return nil
+        }
+        return num.intValue
+    }
+
     private static func copyElementAttribute(_ element: AXUIElement, attribute: CFString) -> AXUIElement? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success,

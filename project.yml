@@ -18,8 +18,8 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         PRODUCT_NAME: OpticCue
         PRODUCT_BUNDLE_IDENTIFIER: com.sinofgreed.opticcue
-        MARKETING_VERSION: "2.0.1"
-        CURRENT_PROJECT_VERSION: "2"
+        MARKETING_VERSION: "2.1.0"
+        CURRENT_PROJECT_VERSION: "3"
         SWIFT_VERSION: "6.0"
         ENABLE_HARDENED_RUNTIME: YES
         ARCHS: "arm64 x86_64"
@@ -32,3 +32,26 @@ targets:
         INFOPLIST_KEY_NSScreenCaptureUsageDescription: "Captures the selected overlay region to analyze questions on screen."
     dependencies:
       - package: KeyboardShortcuts
+  OpticCueTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_NAME: OpticCueTests
+        SWIFT_VERSION: "6.0"
+        MARKETING_VERSION: "2.1.0"
+        CURRENT_PROJECT_VERSION: "3"
+    dependencies:
+      - target: OpticCue
+schemes:
+  OpticCue:
+    build:
+      targets:
+        OpticCue: all
+        OpticCueTests: [test]
+    test:
+      targets:
+        - OpticCueTests

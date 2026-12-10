@@ -8,6 +8,40 @@ final class OverlayHostingView<Content: View>: NSHostingView<Content> {
     }
 }
 
+final class AccessoryFloatingPanel: NSPanel {
+    var allowsInteraction: Bool = true {
+        didSet {
+            ignoresMouseEvents = !allowsInteraction
+        }
+    }
+
+    init(contentRect: NSRect = NSRect(x: 0, y: 0, width: 220, height: 32)) {
+        super.init(
+            contentRect: contentRect,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        self.level = .floating
+        self.backgroundColor = .clear
+        self.isOpaque = false
+        self.hasShadow = false
+        self.hidesOnDeactivate = false
+        self.isFloatingPanel = true
+        self.becomesKeyOnlyIfNeeded = true
+        self.isMovableByWindowBackground = false
+        self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+    }
+
+    override var canBecomeKey: Bool {
+        allowsInteraction
+    }
+
+    override var canBecomeMain: Bool {
+        false
+    }
+}
+
 class DraggableOverlayPanel: NSPanel {
     private struct DragSession {
         let startMouse: NSPoint
@@ -64,6 +98,8 @@ class DraggableOverlayPanel: NSPanel {
         ScreenCaptureService.CaptureTarget(panel: self)
     }
 
+    func didChangeFrameGeometry() {}
+
     func saveFrame() {
         let currentFrame = frame
         guard currentFrame.width >= panelMinSize.width,
@@ -94,11 +130,13 @@ class DraggableOverlayPanel: NSPanel {
         let dx = current.x - session.startMouse.x
         let dy = current.y - session.startMouse.y
         setFrameOrigin(NSPoint(x: session.startFrame.origin.x + dx, y: session.startFrame.origin.y + dy))
+        didChangeFrameGeometry()
     }
 
     func endMoveDrag() {
         moveSession = nil
         saveFrame()
+        didChangeFrameGeometry()
     }
 
     func updateCornerResize() {
@@ -118,11 +156,21 @@ class DraggableOverlayPanel: NSPanel {
             NSRect(x: session.startFrame.origin.x, y: newOriginY, width: newWidth, height: newHeight),
             display: true
         )
+        didChangeFrameGeometry()
     }
 
     func endCornerResize() {
         resizeSession = nil
         saveFrame()
+        didChangeFrameGeometry()
+    }
+
+    func visibleScreenFrame() -> NSRect {
+        let matching = screen
+            ?? NSScreen.screens.first(where: { $0.frame.intersects(frame) })
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+        return matching?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
     }
 
     static func restoredOrDefaultContentRect(
@@ -172,8 +220,16 @@ class DraggableOverlayPanel: NSPanel {
 
 final class OverlayPanel: DraggableOverlayPanel {
     private let appState: AppState
-    private var modeCancellable: AnyCancellable?
+    private let onStartArmed: (() -> Void)?
+    private let onTogglePause: (() -> Void)?
+    private let onStepOnce: (() -> Void)?
+    private let onStopAutomation: (() -> Void)?
+    private var cancellables: Set<AnyCancellable> = []
     private var lastAppliedMode: AppState.Mode?
+
+    private let headerChromePanel: AccessoryFloatingPanel
+    private let runHUDPanel: AccessoryFloatingPanel
+    private let runHUDHostingView: OverlayHostingView<RunHUDView>
 
     private static let frameDefaultsKey = "opticcue.panelFrame"
     private static let minPanelSize = NSSize(width: 180, height: 120)
@@ -181,9 +237,49 @@ final class OverlayPanel: DraggableOverlayPanel {
     init(
         appState: AppState,
         contentRect: NSRect? = nil,
-        onStartArmed: (() -> Void)? = nil
+        onStartArmed: (() -> Void)? = nil,
+        onTogglePause: (() -> Void)? = nil,
+        onStepOnce: (() -> Void)? = nil,
+        onStopAutomation: (() -> Void)? = nil
     ) {
         self.appState = appState
+        self.onStartArmed = onStartArmed
+        self.onTogglePause = onTogglePause
+        self.onStepOnce = onStepOnce
+        self.onStopAutomation = onStopAutomation
+        self.headerChromePanel = AccessoryFloatingPanel(contentRect: NSRect(x: 0, y: 0, width: 260, height: 32))
+        self.runHUDPanel = AccessoryFloatingPanel(contentRect: NSRect(x: 0, y: 0, width: 380, height: 48))
+
+        let togglePauseAction: () -> Void = { [weak appState] in
+            if let onTogglePause {
+                onTogglePause()
+            } else if let appState {
+                appState.isAutomationPaused.toggle()
+            }
+        }
+        let stepOnceAction: () -> Void = {
+            onStepOnce?()
+        }
+        let stopAction: () -> Void = { [weak appState] in
+            if let onStopAutomation {
+                onStopAutomation()
+            } else if let appState {
+                appState.isAutomationRunning = false
+                appState.isAutomationPaused = false
+            }
+        }
+        self.runHUDHostingView = OverlayHostingView(
+            rootView: RunHUDView(
+                appState: appState,
+                onTogglePause: togglePauseAction,
+                onStepOnce: stepOnceAction,
+                onStopAutomation: stopAction
+            )
+        )
+        self.runHUDHostingView.sizingOptions = [.intrinsicContentSize]
+        self.runHUDPanel.contentView = runHUDHostingView
+        self.runHUDPanel.allowsInteraction = true
+
         let fallbackRect = contentRect ?? Self.defaultContentRect()
         super.init(
             frameDefaultsKey: Self.frameDefaultsKey,
@@ -195,15 +291,28 @@ final class OverlayPanel: DraggableOverlayPanel {
             setFrame(contentRect, display: false)
         }
 
-        let rootView = OverlayView(
-            appState: appState,
+        let headerView = QuestionHeaderChromeView(
             onStartArmed: { [weak self] in
-                if let onStartArmed {
+                if let onStartArmed = self?.onStartArmed {
                     onStartArmed()
                 } else {
                     self?.setMode(.armed)
                 }
             },
+            onMoveChanged: { [weak self] in
+                self?.updateMoveDrag()
+            },
+            onMoveEnded: { [weak self] in
+                self?.endMoveDrag()
+            }
+        )
+        let headerHosting = OverlayHostingView(rootView: headerView)
+        headerHosting.sizingOptions = []
+        headerChromePanel.contentView = headerHosting
+        headerChromePanel.allowsInteraction = true
+
+        let rootView = OverlayView(
+            appState: appState,
             onMoveChanged: { [weak self] in
                 self?.updateMoveDrag()
             },
@@ -223,12 +332,37 @@ final class OverlayPanel: DraggableOverlayPanel {
         self.contentView = hostingView
 
         applyMode(appState.mode, orderFront: false)
-        modeCancellable = appState.$mode
+        appState.$mode
             .dropFirst()
             .removeDuplicates()
             .sink { [weak self] newMode in
                 self?.applyMode(newMode, orderFront: false)
             }
+            .store(in: &cancellables)
+
+        Publishers.CombineLatest4(
+            appState.$isAutomationRunning,
+            appState.$isAutomationPaused,
+            appState.$activeQuestionNumber,
+            appState.$activeTotalQuestions
+        )
+        .receive(on: RunLoop.main)
+        .sink { [weak self] _, _, _, _ in
+            self?.syncRunHUDVisibilityAndPosition()
+        }
+        .store(in: &cancellables)
+
+        Publishers.CombineLatest4(
+            appState.$activeModelDisplayName,
+            appState.$lastLatencyMs,
+            appState.$pausedReason,
+            appState.$lastFailoverNotice
+        )
+        .receive(on: RunLoop.main)
+        .sink { [weak self] _, _, _, _ in
+            self?.syncRunHUDVisibilityAndPosition()
+        }
+        .store(in: &cancellables)
     }
 
     func setMode(_ newMode: AppState.Mode) {
@@ -236,6 +370,10 @@ final class OverlayPanel: DraggableOverlayPanel {
             appState.mode = newMode
         }
         applyMode(newMode, orderFront: true)
+    }
+
+    override func didChangeFrameGeometry() {
+        syncAccessoryPanels()
     }
 
     private func applyMode(_ newMode: AppState.Mode, orderFront: Bool) {
@@ -268,6 +406,79 @@ final class OverlayPanel: DraggableOverlayPanel {
                 appState.statusMessage = "Armed Mode — ready to capture"
             }
         }
+        syncAccessoryPanels()
+    }
+
+    private func syncAccessoryPanels() {
+        syncHeaderChromePanel()
+        syncRunHUDVisibilityAndPosition()
+    }
+
+    private func syncHeaderChromePanel() {
+        let showHeader = isVisible && appState.mode == .setup
+        guard showHeader else {
+            if headerChromePanel.parent === self {
+                removeChildWindow(headerChromePanel)
+            }
+            headerChromePanel.orderOut(nil)
+            return
+        }
+
+        let visible = visibleScreenFrame()
+        let chromeHeight: CGFloat = 32
+        let chromeWidth = min(max(frame.width, 220), visible.width)
+        let minX = visible.minX
+        let maxX = max(minX, visible.maxX - chromeWidth)
+        let x = min(max(frame.minX, minX), maxX)
+        let desiredY = frame.maxY + 4
+        let y = min(desiredY, visible.maxY - chromeHeight)
+        headerChromePanel.setFrame(
+            NSRect(x: x, y: y, width: chromeWidth, height: chromeHeight),
+            display: true
+        )
+        if headerChromePanel.parent !== self {
+            addChildWindow(headerChromePanel, ordered: .above)
+        }
+        headerChromePanel.orderFrontRegardless()
+    }
+
+    private func syncRunHUDVisibilityAndPosition() {
+        guard isVisible, appState.mode == .armed, (appState.isAutomationRunning || appState.isAutomationPaused) else {
+            if runHUDPanel.parent === self {
+                removeChildWindow(runHUDPanel)
+            }
+            runHUDPanel.orderOut(nil)
+            return
+        }
+
+        runHUDHostingView.layoutSubtreeIfNeeded()
+        let fit = runHUDHostingView.fittingSize
+        let hudWidth = max(260, min(fit.width, 640))
+        let hudHeight = max(30, fit.height)
+        let visible = visibleScreenFrame()
+
+        let minX = visible.minX + 6
+        let maxX = max(minX, visible.maxX - hudWidth - 6)
+        let x = min(max(frame.midX - hudWidth / 2, minX), maxX)
+
+        let aboveY = frame.maxY + 8
+        let y: CGFloat
+        if aboveY + hudHeight <= visible.maxY {
+            y = aboveY
+        } else if frame.minY - hudHeight - 8 >= visible.minY {
+            y = frame.minY - hudHeight - 8
+        } else {
+            y = max(visible.minY + 6, visible.maxY - hudHeight - 4)
+        }
+
+        runHUDPanel.setFrame(
+            NSRect(x: x, y: y, width: hudWidth, height: hudHeight),
+            display: true
+        )
+        if runHUDPanel.parent !== self {
+            addChildWindow(runHUDPanel, ordered: .above)
+        }
+        runHUDPanel.orderFrontRegardless()
     }
 
     static func restoredOrDefaultContentRect() -> NSRect {

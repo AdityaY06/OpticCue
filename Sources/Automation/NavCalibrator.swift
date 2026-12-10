@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import CoreImage
 import Foundation
@@ -6,13 +7,10 @@ import Vision
 enum NavCalibrator {
     static let compactNavFrameMaxWidth: CGFloat = 110.0
 
-    enum NavMode: String, Sendable, Equatable {
-        case directButtonCompact = "DirectCenter(compact<=110pt)"
-        case directButtonFallback = "DirectCenter(fallback)"
-        case numberedBar = "NumberedBar(OCR)"
-        case numberedBarInterpolated = "NumberedBar(OCR+Interpolated)"
-        case explicitNextButton = "ExplicitNext(OCR)"
-        case arrowNextButton = "ArrowNext(OCR)"
+    enum NavPlanMode: Sendable, Equatable {
+        case numberedBar(coords: [Int: CGPoint])
+        case nextButton(point: CGPoint)
+        case directCenter(point: CGPoint)
     }
 
     struct ResolvedTarget: Sendable, Equatable {
@@ -20,85 +18,126 @@ enum NavCalibrator {
         let modeDescription: String
     }
 
-    struct CalibrationResult: Sendable, Equatable {
-        let navCoords: [Int: CGPoint]
-        let nextButtonPoint: CGPoint?
-        let detectedTotalQuestions: Int?
+    struct PreviewTargetDot: Identifiable, Sendable, Equatable {
+        let id: String
+        let label: String
+        /// Normalized `[0, 1]` point in SwiftUI top-left coordinates inside `NavFrame`.
+        let normalizedPoint: CGPoint
+        let isCrosshair: Bool
+    }
+
+    struct QuestionProgress: Sendable, Equatable {
+        let currentQuestion: Int?
+        let totalQuestions: Int?
+    }
+
+    struct NavPlan: Sendable, Equatable {
+        let mode: NavPlanMode
+        let totalQuestions: Int?
         let calibratedAt: Date
-        let navMode: NavMode
         let detectedNumbers: [Int]
         let barPitchDX: CGFloat?
-        let barOriginX: CGFloat?
-        let barCenterY: CGFloat?
         let navBounds: CGRect?
+        let fallbackNextPoint: CGPoint?
+        let inferredProgressTotal: Int?
+        let setupHelperText: String
+        let isValidSetupFraming: Bool
 
-        init(
-            navCoords: [Int: CGPoint],
-            nextButtonPoint: CGPoint?,
-            detectedTotalQuestions: Int?,
-            calibratedAt: Date,
-            navMode: NavMode = .numberedBar,
-            detectedNumbers: [Int] = [],
-            barPitchDX: CGFloat? = nil,
-            barOriginX: CGFloat? = nil,
-            barCenterY: CGFloat? = nil,
-            navBounds: CGRect? = nil
-        ) {
-            self.navCoords = navCoords
-            self.nextButtonPoint = nextButtonPoint
-            self.detectedTotalQuestions = detectedTotalQuestions
-            self.calibratedAt = calibratedAt
-            self.navMode = navMode
-            self.detectedNumbers = detectedNumbers
-            self.barPitchDX = barPitchDX
-            self.barOriginX = barOriginX
-            self.barCenterY = barCenterY
-            self.navBounds = navBounds
+        var numberedBarMaxQuestion: Int? {
+            guard case .numberedBar(let coords) = mode else { return nil }
+            return coords.keys.max()
         }
 
-        func interpolatedPoint(forQuestion question: Int) -> CGPoint? {
-            guard question >= 1,
-                  let dx = barPitchDX,
-                  let originX = barOriginX,
-                  let centerY = barCenterY,
-                  let bounds = navBounds
-            else {
-                return nil
+        var modeSummary: String {
+            switch mode {
+            case .numberedBar(let coords):
+                return "NumberedBar(\(coords.count) buttons)"
+            case .nextButton:
+                return "NextButton(OCR)"
+            case .directCenter:
+                return "DirectCenter"
             }
-            let predictedX = originX + CGFloat(question) * dx
-            guard predictedX >= bounds.minX - 4.0, predictedX <= bounds.maxX + 4.0 else {
-                return nil
-            }
-            let clampedX = min(max(predictedX, bounds.minX + 2.0), bounds.maxX - 2.0)
-            let clampedY = min(max(centerY, bounds.minY + 2.0), bounds.maxY - 2.0)
-            return CGPoint(x: clampedX, y: clampedY)
+        }
+
+        func withTotalQuestions(_ total: Int?) -> NavPlan {
+            NavPlan(
+                mode: mode,
+                totalQuestions: total,
+                calibratedAt: calibratedAt,
+                detectedNumbers: detectedNumbers,
+                barPitchDX: barPitchDX,
+                navBounds: navBounds,
+                fallbackNextPoint: fallbackNextPoint,
+                inferredProgressTotal: inferredProgressTotal,
+                setupHelperText: setupHelperText,
+                isValidSetupFraming: isValidSetupFraming
+            )
         }
 
         func resolveTarget(forNextQuestion nextQuestion: Int) -> ResolvedTarget? {
-            if navMode == .directButtonCompact || navMode == .directButtonFallback {
-                guard let nextButtonPoint else { return nil }
-                return ResolvedTarget(point: nextButtonPoint, modeDescription: navMode.rawValue)
+            switch mode {
+            case .numberedBar(let coords):
+                if let coord = coords[nextQuestion] {
+                    let kind = detectedNumbers.contains(nextQuestion) ? "OCR" : "Interpolated"
+                    return ResolvedTarget(point: coord, modeDescription: "NumberedBar(\(kind) #\(nextQuestion))")
+                }
+                if let fallbackNextPoint {
+                    return ResolvedTarget(point: fallbackNextPoint, modeDescription: "NumberedBar->NextFallback")
+                }
+                return nil
+
+            case .nextButton(let point):
+                return ResolvedTarget(point: point, modeDescription: "NextButton(OCR)")
+
+            case .directCenter(let point):
+                return ResolvedTarget(point: point, modeDescription: "DirectCenter")
+            }
+        }
+
+        /// Converts calibrated Quartz targets into normalized `[0, 1]` top-left coordinates for Setup preview dots.
+        func previewTargetDots() -> [PreviewTargetDot] {
+            guard let bounds = navBounds, bounds.width > 0, bounds.height > 0 else {
+                return []
             }
 
-            if let coord = navCoords[nextQuestion] {
-                let description = detectedNumbers.contains(nextQuestion)
-                    ? "NumberedBar(OCR #\(nextQuestion))"
-                    : "NumberedBar(Interpolated #\(nextQuestion))"
-                return ResolvedTarget(point: coord, modeDescription: description)
+            func normalize(_ pt: CGPoint) -> CGPoint {
+                let nx = min(max((pt.x - bounds.minX) / bounds.width, 0.04), 0.96)
+                let ny = min(max((pt.y - bounds.minY) / bounds.height, 0.08), 0.92)
+                return CGPoint(x: nx, y: ny)
             }
 
-            if let interpolated = interpolatedPoint(forQuestion: nextQuestion) {
-                return ResolvedTarget(
-                    point: interpolated,
-                    modeDescription: "NumberedBar(Interpolated #\(nextQuestion))"
-                )
-            }
+            switch mode {
+            case .numberedBar(let coords):
+                return coords.keys.sorted().compactMap { num in
+                    guard let pt = coords[num] else { return nil }
+                    return PreviewTargetDot(
+                        id: "dot-\(num)",
+                        label: "\(num)",
+                        normalizedPoint: normalize(pt),
+                        isCrosshair: false
+                    )
+                }
 
-            if let nextButtonPoint {
-                return ResolvedTarget(point: nextButtonPoint, modeDescription: navMode.rawValue)
-            }
+            case .nextButton(let point):
+                return [
+                    PreviewTargetDot(
+                        id: "next-target",
+                        label: ">",
+                        normalizedPoint: normalize(point),
+                        isCrosshair: true
+                    )
+                ]
 
-            return nil
+            case .directCenter(let point):
+                return [
+                    PreviewTargetDot(
+                        id: "center-target",
+                        label: ">",
+                        normalizedPoint: normalize(point),
+                        isCrosshair: true
+                    )
+                ]
+            }
         }
     }
 
@@ -134,49 +173,209 @@ enum NavCalibrator {
         let inliers: [(key: Int, value: CGPoint)]
     }
 
-    /// Captures `NavFrame` ONCE and runs Apple Vision OCR to build a cached screen-coordinate map.
+    // MARK: - Destructive Button Guard
+
+    nonisolated static let destructiveKeywords: [String] = [
+        "end exam",
+        "end test",
+        "sign out",
+        "finish",
+        "submit",
+        "reset",
+        "clear"
+    ]
+
+    nonisolated static func matchDestructiveKeyword(in text: String) -> String? {
+        let normalized = text
+            .lowercased()
+            .replacingOccurrences(of: "-", with: " ")
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+        guard !normalized.isEmpty else { return nil }
+
+        for keyword in destructiveKeywords {
+            let escaped = NSRegularExpression.escapedPattern(for: keyword)
+            let pattern = #"(?:^|\b)"# + escaped + #"(?:\b|$)"#
+            if normalized.range(of: pattern, options: .regularExpression) != nil {
+                return keyword
+            }
+        }
+        return nil
+    }
+
+    /// Checks whether a Quartz screen coordinate lands on or within `withinRadius` (40pt)
+    /// of a destructive UI button (`Finish`, `Submit`, `End Exam`, `End Test`, `Sign out`, `Reset`, `Clear`).
+    nonisolated static func checkDestructiveTarget(
+        atQuartzPoint point: CGPoint,
+        ocrObservations: [(text: String, quartzRect: CGRect)],
+        withinRadius radius: CGFloat = 40.0
+    ) -> String? {
+        let hasSafeTokenDirectlyUnderPoint = ocrObservations.contains { obs in
+            guard matchDestructiveKeyword(in: obs.text) == nil else { return false }
+            return obs.quartzRect.insetBy(dx: -3, dy: -3).contains(point)
+        }
+
+        for obs in ocrObservations {
+            guard let keyword = matchDestructiveKeyword(in: obs.text) else { continue }
+            let rect = obs.quartzRect
+            let dist = distance(from: point, to: rect)
+            guard dist <= radius else { continue }
+
+            // Direct hit or immediate adjacency (< 16pt) always blocks.
+            if rect.insetBy(dx: -8, dy: -8).contains(point) || dist <= 16.0 {
+                return keyword
+            }
+            // Within 16..40pt: block unless a separate non-destructive button/option directly contains the click.
+            if !hasSafeTokenDirectlyUnderPoint {
+                return keyword
+            }
+        }
+        return nil
+    }
+
+    /// Captures a tight 160x100pt patch around `point` and inspects OCR text within 40pt for destructive keywords.
+    @MainActor
+    static func inspectQuartzCoordinateForDestructiveButton(
+        _ point: CGPoint
+    ) async -> String? {
+        let primaryHeight = AccessibilityHelper.primaryDisplayHeight()
+        let patchQuartz = CGRect(x: point.x - 80, y: point.y - 50, width: 160, height: 100)
+        let patchAppKit = ScreenCaptureService.appKitRect(
+            fromQuartzRect: patchQuartz,
+            primaryDisplayHeight: primaryHeight
+        )
+        let target = ScreenCaptureService.CaptureTarget(
+            screenRect: patchAppKit,
+            primaryDisplayHeight: primaryHeight
+        )
+
+        guard let captured = try? await ScreenCaptureService.capture(target) else {
+            return nil
+        }
+
+        let capturedQuartzRect = AccessibilityHelper.quartzRect(
+            fromAppKitRect: captured.screenRect,
+            primaryDisplayHeight: primaryHeight
+        )
+        guard let lines = try? await VisionOCRService.recognizeLines(
+            in: captured.cgImage,
+            recognitionLevel: .fast,
+            usesLanguageCorrection: false
+        ) else {
+            return nil
+        }
+
+        let observations: [(text: String, quartzRect: CGRect)] = lines.map { line in
+            let topLeft = AccessibilityHelper.topLeftNormalizedRect(fromVisionNormalizedRect: line.normalizedRect)
+            let qRect = CGRect(
+                x: capturedQuartzRect.minX + topLeft.minX * capturedQuartzRect.width,
+                y: capturedQuartzRect.minY + topLeft.minY * capturedQuartzRect.height,
+                width: topLeft.width * capturedQuartzRect.width,
+                height: topLeft.height * capturedQuartzRect.height
+            )
+            return (line.text, qRect)
+        }
+
+        return checkDestructiveTarget(atQuartzPoint: point, ocrObservations: observations, withinRadius: 40.0)
+    }
+
+    private nonisolated static func distance(from point: CGPoint, to rect: CGRect) -> CGFloat {
+        let dx = max(rect.minX - point.x, 0, point.x - rect.maxX)
+        let dy = max(rect.minY - point.y, 0, point.y - rect.maxY)
+        return hypot(dx, dy)
+    }
+
+    // MARK: - One-Shot Calibration
+
+    /// Captures `NavFrame` ONCE at Start and builds a cached `NavPlan` for the entire session.
     static func calibrate(
         target: ScreenCaptureService.CaptureTarget,
-        totalQuestionsHint: Int? = nil
-    ) async throws -> CalibrationResult {
+        manualTotalQuestions: Int? = nil,
+        questionFrameProgress: QuestionProgress? = nil
+    ) async throws -> NavPlan {
         let captured = try await ScreenCaptureService.capture(target)
         let quartzNavRect = AccessibilityHelper.quartzRect(
             fromAppKitRect: captured.screenRect,
             primaryDisplayHeight: target.primaryDisplayHeight
         )
         let tokens = try await recognizeNavigationTokens(in: captured.cgImage)
-        let result = buildCalibrationResult(
+        let rawPlan = buildNavPlan(
             from: tokens,
             quartzNavRect: quartzNavRect,
-            totalQuestionsHint: totalQuestionsHint
+            totalQuestionsHint: manualTotalQuestions ?? questionFrameProgress?.totalQuestions
         )
+        let resolvedTotal = resolveTotalQuestions(
+            manualOverride: manualTotalQuestions,
+            questionFrameTotal: questionFrameProgress?.totalQuestions,
+            navPlan: rawPlan
+        )
+        let finalPlan = rawPlan.withTotalQuestions(resolvedTotal)
 
-        let nextDesc = result.nextButtonPoint.map {
-            String(format: "(%.1f, %.1f)", $0.x, $0.y)
-        } ?? "nil"
-        let pitchDesc = result.barPitchDX.map { String(format: "%.1fpt", $0) } ?? "nil"
+        let pitchDesc = finalPlan.barPitchDX.map { String(format: "%.1fpt", $0) } ?? "nil"
         print(
             "[OpticCue][NavCalibrator] frame=(\(Int(quartzNavRect.minX)), \(Int(quartzNavRect.minY)), "
-                + "\(Int(quartzNavRect.width))x\(Int(quartzNavRect.height))) | mode=\(result.navMode.rawValue) "
-                + "| ocrNumbers=\(result.detectedNumbers) | mapped=\(result.navCoords.count) "
-                + "| pitchDX=\(pitchDesc) | total=\(result.detectedTotalQuestions.map(String.init) ?? "nil") "
-                + "| nextBtn=\(nextDesc)"
+                + "\(Int(quartzNavRect.width))x\(Int(quartzNavRect.height))) | mode=\(finalPlan.modeSummary) "
+                + "| ocrNumbers=\(finalPlan.detectedNumbers) | pitchDX=\(pitchDesc) "
+                + "| total=\(finalPlan.totalQuestions.map(String.init) ?? "auto-stop(100)")"
         )
-        return result
+        return finalPlan
     }
 
-    static func buildCalibrationResult(
+    /// Lightweight live preview for Setup Mode feedback badge and target dots.
+    static func previewFraming(
+        target: ScreenCaptureService.CaptureTarget,
+        manualTotalQuestions: Int? = nil
+    ) async throws -> NavPlan {
+        let captured = try await ScreenCaptureService.capture(target)
+        let quartzNavRect = AccessibilityHelper.quartzRect(
+            fromAppKitRect: captured.screenRect,
+            primaryDisplayHeight: target.primaryDisplayHeight
+        )
+        let tokens = try await recognizeNavigationTokens(in: captured.cgImage)
+        return buildNavPlan(
+            from: tokens,
+            quartzNavRect: quartzNavRect,
+            totalQuestionsHint: manualTotalQuestions
+        )
+    }
+
+    /// Resolution priority:
+    /// 1. User's manual Total Questions setting (if > 0)
+    /// 2. Parsed total from QuestionFrame OCR (or NavFrame progress indicator e.g. `1 of 15`)
+    /// 3. Highest detected number in NavFrame (ONLY when in `.numberedBar` mode)
+    /// 4. `nil` -> Continuous Auto-Stop Mode (safety cap 100)
+    nonisolated static func resolveTotalQuestions(
+        manualOverride: Int?,
+        questionFrameTotal: Int?,
+        navPlan: NavPlan
+    ) -> Int? {
+        if let manualOverride, manualOverride > 0 {
+            return manualOverride
+        }
+        if let questionFrameTotal, questionFrameTotal > 0 {
+            return questionFrameTotal
+        }
+        if let navBarMax = navPlan.numberedBarMaxQuestion, navBarMax > 0 {
+            return navBarMax
+        }
+        if let navProgress = navPlan.inferredProgressTotal, navProgress > 0 {
+            return navProgress
+        }
+        return nil
+    }
+
+    nonisolated static func buildNavPlan(
         from tokens: [DetectedToken],
         quartzNavRect: CGRect,
         totalQuestionsHint: Int? = nil,
         calibratedAt: Date = Date()
-    ) -> CalibrationResult {
+    ) -> NavPlan {
         let navCenter = AccessibilityHelper.quartzScreenPoint(
             forNormalizedTopLeftRect: CGRect(x: 0, y: 0, width: 1, height: 1),
             insideQuartzRect: quartzNavRect
         )
 
-        var rawDetectedNumbers: [Int: CGPoint] = [:]
+        var candidateNumbers: [Int: [CGPoint]] = [:]
         var explicitNextPoint: CGPoint?
         var fallbackArrowPoint: CGPoint?
         var inferredProgressTotal: Int?
@@ -189,6 +388,10 @@ enum NavCalibrator {
 
             if let progressTotal = parseProgressTotal(from: trimmed) {
                 inferredProgressTotal = max(inferredProgressTotal ?? 0, progressTotal)
+                continue
+            }
+
+            if matchDestructiveKeyword(in: trimmed) != nil {
                 continue
             }
 
@@ -206,38 +409,52 @@ enum NavCalibrator {
                 continue
             }
 
+            if isIgnoredControlToken(trimmed) {
+                continue
+            }
+
             if let questionNumber = parseQuestionNumberToken(trimmed) {
-                if rawDetectedNumbers[questionNumber] == nil {
-                    rawDetectedNumbers[questionNumber] = screenPoint
-                }
+                candidateNumbers[questionNumber, default: []].append(screenPoint)
             }
         }
 
-        // Direct-button mode when the user sizes NavFrame compactly over an icon-only ">" button.
+        // Disambiguate repeated numbers (e.g. "ASSESSMENT · 15" on left + circle "15" on right)
+        // by preferring the rightmost monotonic coordinate for higher numbers when multiple exist.
+        var rawDetectedNumbers: [Int: CGPoint] = [:]
+        for (num, points) in candidateNumbers {
+            if points.count == 1, let only = points.first {
+                rawDetectedNumbers[num] = only
+            } else if let rightmost = points.max(by: { $0.x < $1.x }) {
+                rawDetectedNumbers[num] = rightmost
+            }
+        }
+
+        // Compact NavFrame placed tightly over ">" / Next icon always uses directCenter
+        // and never triggers single-digit total=1 stops.
         if quartzNavRect.width <= compactNavFrameMaxWidth {
-            return CalibrationResult(
-                navCoords: [:],
-                nextButtonPoint: navCenter,
-                detectedTotalQuestions: inferredProgressTotal,
+            return NavPlan(
+                mode: .directCenter(point: navCenter),
+                totalQuestions: inferredProgressTotal,
                 calibratedAt: calibratedAt,
-                navMode: .directButtonCompact,
                 detectedNumbers: [],
-                navBounds: quartzNavRect
+                barPitchDX: nil,
+                navBounds: quartzNavRect,
+                fallbackNextPoint: navCenter,
+                inferredProgressTotal: inferredProgressTotal,
+                setupHelperText: "✓ Next button mode (will click center)",
+                isValidSetupFraming: true
             )
         }
 
-        let sortedDetectedKeys = rawDetectedNumbers.keys.sorted()
-        let detectedMax = sortedDetectedKeys.max()
-        let detectedTotal = [detectedMax, inferredProgressTotal].compactMap { $0 }.max()
+        let nextFallback = explicitNextPoint ?? fallbackArrowPoint
 
-        // Horizontal bar linear pitch computation & interpolation when >= 2 numbers are detected.
+        // Numbered bar calibration (requires >= 2 distinct numbered buttons so stray digits like "1" never misclassify).
         if rawDetectedNumbers.count >= 2,
            let fit = fitHorizontalNumberBar(from: rawDetectedNumbers, in: quartzNavRect) {
-            var interpolatedCoords = Dictionary(uniqueKeysWithValues: fit.inliers)
-            let inlierKeys = fit.inliers.map(\.key)
-            let inlierMax = inlierKeys.max()
-            let targetTotal = max(inlierMax ?? 0, inferredProgressTotal ?? 0, totalQuestionsHint ?? 0)
-            var didInterpolate = false
+            var coords = Dictionary(uniqueKeysWithValues: fit.inliers)
+            let inlierKeys = fit.inliers.map(\.key).sorted()
+            let inlierMax = inlierKeys.max() ?? 0
+            let targetTotal = max(inlierMax, inferredProgressTotal ?? 0, totalQuestionsHint ?? 0)
 
             if targetTotal >= 1 {
                 for q in 1...targetTotal {
@@ -251,81 +468,232 @@ enum NavCalibrator {
                     let clampedY = min(max(fit.centerY, quartzNavRect.minY + 2.0), quartzNavRect.maxY - 2.0)
                     let predictedPoint = CGPoint(x: clampedX, y: clampedY)
 
-                    if let existing = interpolatedCoords[q] {
+                    if let existing = coords[q] {
                         let expectedTol = max(8.0, fit.pitchDX * 0.45)
                         if abs(existing.x - predictedX) > expectedTol {
-                            interpolatedCoords[q] = predictedPoint
-                            didInterpolate = true
+                            coords[q] = predictedPoint
                         }
                     } else {
-                        interpolatedCoords[q] = predictedPoint
-                        didInterpolate = true
+                        coords[q] = predictedPoint
                     }
                 }
             }
 
-            let resolvedTotal = [interpolatedCoords.keys.max(), inferredProgressTotal].compactMap { $0 }.max()
-            return CalibrationResult(
-                navCoords: interpolatedCoords,
-                nextButtonPoint: explicitNextPoint ?? fallbackArrowPoint,
-                detectedTotalQuestions: resolvedTotal,
+            let barMax = coords.keys.max()
+            let resolvedTotal = [barMax, inferredProgressTotal].compactMap { $0 }.max()
+            return NavPlan(
+                mode: .numberedBar(coords: coords),
+                totalQuestions: resolvedTotal,
                 calibratedAt: calibratedAt,
-                navMode: didInterpolate ? .numberedBarInterpolated : .numberedBar,
-                detectedNumbers: inlierKeys.sorted(),
+                detectedNumbers: inlierKeys,
                 barPitchDX: fit.pitchDX,
-                barOriginX: fit.originX,
-                barCenterY: fit.centerY,
-                navBounds: quartzNavRect
+                navBounds: quartzNavRect,
+                fallbackNextPoint: nextFallback,
+                inferredProgressTotal: inferredProgressTotal,
+                setupHelperText: "✓ \(coords.count) numbered buttons detected",
+                isValidSetupFraming: true
             )
         }
 
         if rawDetectedNumbers.count >= 2 {
-            return CalibrationResult(
-                navCoords: rawDetectedNumbers,
-                nextButtonPoint: explicitNextPoint ?? fallbackArrowPoint,
-                detectedTotalQuestions: detectedTotal,
+            let sortedKeys = rawDetectedNumbers.keys.sorted()
+            let resolvedTotal = [sortedKeys.max(), inferredProgressTotal].compactMap { $0 }.max()
+            return NavPlan(
+                mode: .numberedBar(coords: rawDetectedNumbers),
+                totalQuestions: resolvedTotal,
                 calibratedAt: calibratedAt,
-                navMode: .numberedBar,
-                detectedNumbers: sortedDetectedKeys,
-                navBounds: quartzNavRect
+                detectedNumbers: sortedKeys,
+                barPitchDX: nil,
+                navBounds: quartzNavRect,
+                fallbackNextPoint: nextFallback,
+                inferredProgressTotal: inferredProgressTotal,
+                setupHelperText: "✓ \(rawDetectedNumbers.count) numbered buttons detected",
+                isValidSetupFraming: true
             )
         }
 
-        if let explicitNextPoint {
-            return CalibrationResult(
-                navCoords: rawDetectedNumbers,
-                nextButtonPoint: explicitNextPoint,
-                detectedTotalQuestions: detectedTotal,
+        if let nextPoint = explicitNextPoint ?? fallbackArrowPoint {
+            return NavPlan(
+                mode: .nextButton(point: nextPoint),
+                totalQuestions: inferredProgressTotal,
                 calibratedAt: calibratedAt,
-                navMode: .explicitNextButton,
-                detectedNumbers: sortedDetectedKeys,
-                navBounds: quartzNavRect
+                detectedNumbers: [],
+                barPitchDX: nil,
+                navBounds: quartzNavRect,
+                fallbackNextPoint: nextPoint,
+                inferredProgressTotal: inferredProgressTotal,
+                setupHelperText: "✓ Next button mode (will click center)",
+                isValidSetupFraming: true
             )
         }
 
-        if let fallbackArrowPoint {
-            return CalibrationResult(
-                navCoords: rawDetectedNumbers,
-                nextButtonPoint: fallbackArrowPoint,
-                detectedTotalQuestions: detectedTotal,
-                calibratedAt: calibratedAt,
-                navMode: .arrowNextButton,
-                detectedNumbers: sortedDetectedKeys,
-                navBounds: quartzNavRect
-            )
-        }
-
-        // Direct-button fallback: OCR found no "Next" text and fewer than 2 numbers.
-        return CalibrationResult(
-            navCoords: [:],
-            nextButtonPoint: navCenter,
-            detectedTotalQuestions: detectedTotal,
+        // Wide frame (> 110pt) with no numbered bar and no recognized Next / '>' token.
+        return NavPlan(
+            mode: .directCenter(point: navCenter),
+            totalQuestions: inferredProgressTotal,
             calibratedAt: calibratedAt,
-            navMode: .directButtonFallback,
-            detectedNumbers: sortedDetectedKeys,
-            navBounds: quartzNavRect
+            detectedNumbers: [],
+            barPitchDX: nil,
+            navBounds: quartzNavRect,
+            fallbackNextPoint: navCenter,
+            inferredProgressTotal: inferredProgressTotal,
+            setupHelperText: "Tip: Shrink tightly around numbers 1..15 OR only around the '>' button",
+            isValidSetupFraming: false
         )
     }
+
+    // MARK: - QuestionFrame Progress Parsing
+
+    /// Parses QuestionFrame OCR once at Start to extract `(startingQuestionIndex, totalQuestions)`
+    /// from headers like `QUESTION 1 OF 15`, `QUESTION 6 OF 15 · CHOOSE ONE ANSWER`, `1 / 15`, or `Q1 of 15`.
+    nonisolated static func parseQuestionFrameProgress(from lines: [OCRLine]) -> QuestionProgress {
+        guard !lines.isEmpty else {
+            return QuestionProgress(currentQuestion: nil, totalQuestions: nil)
+        }
+
+        let visualRows = VisionOCRService.extractVisualRows(from: lines)
+        var candidates: [(text: String, isTopHalf: Bool)] = visualRows.map { row in
+            (row.fullText, row.topLeftRect.midY <= 0.50)
+        }
+        for line in lines {
+            let isTop = (1.0 - line.normalizedRect.midY) <= 0.50
+            candidates.append((line.text, isTop))
+        }
+
+        var bestCurrent: Int?
+        var bestTotal: Int?
+
+        // Pass 1: Explicit "QUESTION N OF M" / "Q1 of 15" headers.
+        for candidate in candidates {
+            if let match = parseExplicitQuestionProgress(candidate.text) {
+                bestCurrent = bestCurrent ?? match.currentQuestion
+                bestTotal = bestTotal ?? match.totalQuestions
+                if bestCurrent != nil && bestTotal != nil {
+                    return QuestionProgress(currentQuestion: bestCurrent, totalQuestions: bestTotal)
+                }
+            }
+        }
+
+        // Pass 2: Standalone "1 / 15" or "1 of 15" header lines (prefer top half, exclude math/dates).
+        let sortedByTop = candidates.sorted { lhs, rhs in
+            lhs.isTopHalf && !rhs.isTopHalf
+        }
+        for candidate in sortedByTop {
+            if let match = parseStandaloneRatioProgress(candidate.text) {
+                bestCurrent = bestCurrent ?? match.currentQuestion
+                bestTotal = bestTotal ?? match.totalQuestions
+                if bestCurrent != nil && bestTotal != nil {
+                    return QuestionProgress(currentQuestion: bestCurrent, totalQuestions: bestTotal)
+                }
+            }
+        }
+
+        // Pass 3: Partial headers ("Question 3" without total, or "OF 15" without current).
+        for candidate in sortedByTop {
+            if bestCurrent == nil, let onlyCurrent = parseCurrentOnlyHeader(candidate.text) {
+                bestCurrent = onlyCurrent
+            }
+            if bestTotal == nil, let onlyTotal = parseTotalOnlyHeader(candidate.text) {
+                bestTotal = onlyTotal
+            }
+            if bestCurrent != nil && bestTotal != nil {
+                break
+            }
+        }
+
+        return QuestionProgress(currentQuestion: bestCurrent, totalQuestions: bestTotal)
+    }
+
+    private nonisolated static func parseExplicitQuestionProgress(_ raw: String) -> QuestionProgress? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !containsMathOrDateMarkers(trimmed) else { return nil }
+
+        let pattern = #"(?i)\b(?:question|q\.?|item|problem)\s*#?\s*(\d{1,3})\s*(?:of|/)\s*(\d{1,3})\b"#
+        guard let groups = firstRegexMatchGroups(pattern: pattern, in: trimmed),
+              groups.count == 2,
+              let current = Int(groups[0]),
+              let total = Int(groups[1]),
+              (1...500).contains(current),
+              (1...500).contains(total),
+              current <= total
+        else {
+            return nil
+        }
+        return QuestionProgress(currentQuestion: current, totalQuestions: total)
+    }
+
+    private nonisolated static func parseStandaloneRatioProgress(_ raw: String) -> QuestionProgress? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !containsMathOrDateMarkers(trimmed) else { return nil }
+
+        let pattern = #"(?i)^(?:#|page\s*)?(\d{1,3})\s*(?:of|/)\s*(\d{1,3})\s*[:.\-]*$"#
+        guard let groups = firstRegexMatchGroups(pattern: pattern, in: trimmed),
+              groups.count == 2,
+              let current = Int(groups[0]),
+              let total = Int(groups[1]),
+              (1...500).contains(current),
+              (2...500).contains(total),
+              current <= total
+        else {
+            return nil
+        }
+        return QuestionProgress(currentQuestion: current, totalQuestions: total)
+    }
+
+    private nonisolated static func parseCurrentOnlyHeader(_ raw: String) -> Int? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !containsMathOrDateMarkers(trimmed) else { return nil }
+
+        let pattern = #"(?i)^(?:question|q\.?)\s*#?\s*(\d{1,3})(?:\s*[:.\-)]|\s+|$)"#
+        guard let groups = firstRegexMatchGroups(pattern: pattern, in: trimmed),
+              groups.count == 1,
+              let current = Int(groups[0]),
+              (1...500).contains(current)
+        else {
+            return nil
+        }
+        return current
+    }
+
+    private nonisolated static func parseTotalOnlyHeader(_ raw: String) -> Int? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !containsMathOrDateMarkers(trimmed) else { return nil }
+
+        let pattern = #"(?i)^(?:question\s+of|of)\s+(\d{1,3})\b"#
+        guard let groups = firstRegexMatchGroups(pattern: pattern, in: trimmed),
+              groups.count == 1,
+              let total = Int(groups[0]),
+              (2...500).contains(total)
+        else {
+            return nil
+        }
+        return total
+    }
+
+    private nonisolated static func containsMathOrDateMarkers(_ text: String) -> Bool {
+        if text.contains("=") || text.contains("+") || text.contains("*") || text.contains("%") || text.contains("?") {
+            return true
+        }
+        let slashCount = text.filter { $0 == "/" }.count
+        return slashCount > 1
+    }
+
+    private nonisolated static func firstRegexMatchGroups(pattern: String, in text: String) -> [String]? {
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)),
+              match.numberOfRanges >= 2
+        else {
+            return nil
+        }
+        var results: [String] = []
+        for idx in 1..<match.numberOfRanges {
+            guard let range = Range(match.range(at: idx), in: text) else { return nil }
+            results.append(String(text[range]))
+        }
+        return results
+    }
+
+    // MARK: - Vision Navigation OCR
 
     static func recognizeNavigationTokens(in image: CGImage) async throws -> [DetectedToken] {
         guard image.width > 0, image.height > 0 else {
@@ -339,7 +707,6 @@ enum NavCalibrator {
 
             let request = VNRecognizeTextRequest()
             request.recognitionLevel = .accurate
-            // Disable language correction and height filtering so isolated single digits ("1".."9") are preserved.
             request.usesLanguageCorrection = false
             request.minimumTextHeight = 0
 
@@ -355,12 +722,21 @@ enum NavCalibrator {
                 guard !fullText.isEmpty else { continue }
 
                 let obsBox = mapToOriginalVisionBox(observation.boundingBox, transform: transform)
-                if isExplicitNextLabel(fullText) || parseProgressTotal(from: fullText) != nil {
+                let lowerFull = fullText.lowercased()
+
+                // Skip metadata prefixes like "ASSESSMENT · 15" so the header count never shadows circle #15.
+                if lowerFull.contains("assessment") && !isExplicitNextLabel(fullText) {
+                    continue
+                }
+
+                if isExplicitNextLabel(fullText)
+                    || parseProgressTotal(from: fullText) != nil
+                    || matchDestructiveKeyword(in: fullText) != nil {
                     tokens.append(DetectedToken(text: fullText, visionBox: obsBox))
                     continue
                 }
 
-                // Split multi-token strips (e.g. "1 2 3 4 Next" or "15>") using exact sub-range bounding boxes.
+                // Split multi-token strips (e.g. "< 1 2 3 4 Next" or "15>") using exact sub-range bounding boxes.
                 let tokenRanges = navigationTokenRanges(in: candidate.string)
                 if tokenRanges.count <= 1 {
                     tokens.append(DetectedToken(text: fullText, visionBox: obsBox))
@@ -399,7 +775,7 @@ enum NavCalibrator {
         let origHeight = CGFloat(image.height)
         guard origWidth > 0, origHeight > 0 else { return nil }
 
-        let upscale: CGFloat = 3.0
+        let upscale: CGFloat = origWidth <= 1200 ? 3.0 : max(1.5, 3600.0 / origWidth)
         let scaledWidth = origWidth * upscale
         let scaledHeight = origHeight * upscale
         let padding: CGFloat = 48.0
@@ -499,13 +875,18 @@ enum NavCalibrator {
         let sorted = detected.sorted { $0.key < $1.key }
         guard sorted.count >= 2 else { return nil }
 
-        let sortedYs = sorted.map(\.value.y).sorted()
-        let medianY = sortedYs[sortedYs.count / 2]
+        // Select the horizontal Y-band containing the largest cluster of numbered circles.
         let yTolerance = max(14.0, quartzNavRect.height * 0.35)
-        let rowEntries = sorted.filter { abs($0.value.y - medianY) <= yTolerance }
+        var bestRowEntries: [(key: Int, value: CGPoint)] = []
+        for anchor in sorted {
+            let band = sorted.filter { abs($0.value.y - anchor.value.y) <= yTolerance }
+            if band.count > bestRowEntries.count {
+                bestRowEntries = band
+            }
+        }
+        let rowEntries = bestRowEntries
         guard rowEntries.count >= 2 else { return nil }
 
-        // Gather positive left-to-right slopes across all pairs to estimate uniform horizontal pitch.
         var allSlopes: [CGFloat] = []
         for i in 0..<rowEntries.count {
             for j in (i + 1)..<rowEntries.count {
@@ -523,7 +904,6 @@ enum NavCalibrator {
         let referencePitch = sortedPool[sortedPool.count / 2]
         let pitchTolerance = max(4.0, referencePitch * 0.25)
 
-        // Retain entries that agree with the horizontal pitch to resist stray outlier digits.
         let inliers = rowEntries.filter { entry in
             rowEntries.contains { peer in
                 guard peer.key != entry.key else { return false }
@@ -566,22 +946,40 @@ enum NavCalibrator {
     }
 
     private nonisolated static func navigationTokenRanges(in string: String) -> [Range<String.Index>] {
-        let arrowCharacters = CharacterSet(charactersIn: ">›»→")
+        let leadingArrowChars = CharacterSet(charactersIn: "<‹«←|")
+        let trailingArrowChars = CharacterSet(charactersIn: ">›»→|")
         var refined: [Range<String.Index>] = []
 
         for range in whitespaceSeparatedRanges(in: string) {
-            let token = String(string[range])
+            var workingRange = range
+            var trailingArrowRange: Range<String.Index>?
+
+            let token = String(string[workingRange])
             if token.count > 1,
-               let lastScalar = token.unicodeScalars.last,
-               arrowCharacters.contains(lastScalar) {
-                let splitIndex = string.index(before: range.upperBound)
-                if splitIndex > range.lowerBound {
-                    refined.append(range.lowerBound..<splitIndex)
-                    refined.append(splitIndex..<range.upperBound)
-                    continue
+               let firstScalar = token.unicodeScalars.first,
+               leadingArrowChars.contains(firstScalar) {
+                let splitIndex = string.index(after: workingRange.lowerBound)
+                if splitIndex < workingRange.upperBound {
+                    refined.append(workingRange.lowerBound..<splitIndex)
+                    workingRange = splitIndex..<workingRange.upperBound
                 }
             }
-            refined.append(range)
+
+            let remainder = String(string[workingRange])
+            if remainder.count > 1,
+               let lastScalar = remainder.unicodeScalars.last,
+               trailingArrowChars.contains(lastScalar) {
+                let splitIndex = string.index(before: workingRange.upperBound)
+                if splitIndex > workingRange.lowerBound {
+                    trailingArrowRange = splitIndex..<workingRange.upperBound
+                    workingRange = workingRange.lowerBound..<splitIndex
+                }
+            }
+
+            refined.append(workingRange)
+            if let trailingArrowRange {
+                refined.append(trailingArrowRange)
+            }
         }
         return refined
     }
@@ -624,17 +1022,44 @@ enum NavCalibrator {
         return ranges
     }
 
+    nonisolated static func isIgnoredControlToken(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+
+        let lower = trimmed.lowercased()
+        let prevArrows: Set<String> = ["<", "‹", "«", "←", "|<", "<<", "|"]
+        if prevArrows.contains(trimmed) {
+            return true
+        }
+
+        let ignoredLabels: Set<String> = [
+            "quiz", "assessment", "mark", "for", "review", "mark for review", "flag", "flagged",
+            "prev", "previous", "back", "submit", "finish", "done", "skip", "save",
+            "question", "questions", "nav", "menu", "of", "·", "•"
+        ]
+        if ignoredLabels.contains(lower) {
+            return true
+        }
+
+        if trimmed.contains(":") || trimmed.contains("/") || trimmed.contains("%") || trimmed.contains("$") {
+            return true
+        }
+        return false
+    }
+
     nonisolated static func parseQuestionNumberToken(_ raw: String) -> Int? {
         var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return nil }
+        guard !cleaned.isEmpty, !isIgnoredControlToken(cleaned) else { return nil }
 
-        // Strip common surrounding badge punctuation like "(1)", "[1]", "1.", "#1", "Q1".
-        if cleaned.uppercased().hasPrefix("Q") && cleaned.count > 1 {
+        if (cleaned.hasPrefix("Q") || cleaned.hasPrefix("q")) && cleaned.count > 1 {
             cleaned = String(cleaned.dropFirst())
         }
         cleaned = cleaned.trimmingCharacters(in: CharacterSet(charactersIn: "()[]{}#.:"))
-        guard !cleaned.isEmpty, cleaned.allSatisfy(\.isASCII), cleaned.allSatisfy(\.isNumber),
-              let number = Int(cleaned), (1...500).contains(number)
+        guard !cleaned.isEmpty,
+              cleaned.allSatisfy(\.isASCII),
+              cleaned.allSatisfy(\.isNumber),
+              let number = Int(cleaned),
+              (1...500).contains(number)
         else {
             return nil
         }
@@ -648,7 +1073,7 @@ enum NavCalibrator {
               match.numberOfRanges == 2,
               let totalRange = Range(match.range(at: 1), in: raw),
               let total = Int(raw[totalRange]),
-              (1...500).contains(total)
+              (2...500).contains(total)
         else {
             return nil
         }
@@ -666,7 +1091,7 @@ enum NavCalibrator {
 
     nonisolated static func isArrowNextSymbol(_ raw: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed == ">" || trimmed == "›" || trimmed == "»" || trimmed == "→"
+        return trimmed == ">" || trimmed == "›" || trimmed == "»" || trimmed == "→" || trimmed == ">|" || trimmed == ">>"
     }
 
     private nonisolated static func clampUnitRect(_ rect: CGRect) -> CGRect {

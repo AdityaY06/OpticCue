@@ -15,6 +15,10 @@ extension KeyboardShortcuts.Name {
         "stopAutomation",
         initial: .init(.k, modifiers: [.command, .shift])
     )
+    static let togglePauseAutomation = Self(
+        "togglePauseAutomation",
+        initial: .init(.p, modifiers: [.command, .shift])
+    )
 }
 
 @MainActor
@@ -26,14 +30,16 @@ final class HotkeyManager {
     func start(
         onCaptureQuestion: @escaping @MainActor () -> Void,
         onClearOverlay: @escaping @MainActor () -> Void,
-        onStopAutomation: @escaping @MainActor () -> Void
+        onStopAutomation: @escaping @MainActor () -> Void,
+        onTogglePauseAutomation: @escaping @MainActor () -> Void
     ) {
         stop()
 
         listenerTasks = [
             listen(for: .captureQuestion, action: onCaptureQuestion),
             listen(for: .clearOverlay, action: onClearOverlay),
-            listen(for: .stopAutomation, action: onStopAutomation)
+            listen(for: .stopAutomation, action: onStopAutomation),
+            listen(for: .togglePauseAutomation, action: onTogglePauseAutomation)
         ]
     }
 

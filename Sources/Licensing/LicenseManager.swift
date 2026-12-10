@@ -28,7 +28,7 @@ final class LicenseManager: ObservableObject {
             case .emptyKey:
                 return "Enter a license key first"
             case .invalidMasterKey:
-                return "Invalid master key signature or payload"
+                return "Invalid Master Key signature"
             case .missingInstanceID:
                 return "No active license instance found on this Mac"
             case .invalidEndpointURL:
@@ -121,7 +121,14 @@ final class LicenseManager: ObservableObject {
     }
 
     @Published private(set) var tier: AccessTier = .free
-    @Published var licenseKeyInput: String = ""
+    @Published var licenseKeyInput: String = "" {
+        didSet {
+            let cleaned = Self.sanitizeLicenseKey(licenseKeyInput)
+            if licenseKeyInput != cleaned {
+                licenseKeyInput = cleaned
+            }
+        }
+    }
     @Published private(set) var isProcessing: Bool = false
     @Published var statusMessage: String = ""
     @Published private(set) var statusIsError: Bool = false
@@ -130,10 +137,16 @@ final class LicenseManager: ObservableObject {
 
     private var storedLicense: StoredLicense?
     private var stateEpoch: Int = 0
+    private let persistToDisk: Bool
 
-    init() {
+    init(persistToDisk: Bool = true) {
+        self.persistToDisk = persistToDisk
         refreshDailyCaptureCounter()
-        loadInitialLicenseState()
+        if persistToDisk {
+            loadInitialLicenseState()
+        } else {
+            tier = .free
+        }
     }
 
     var isProOrMaster: Bool {
@@ -207,7 +220,10 @@ final class LicenseManager: ObservableObject {
     // MARK: - Activation, Validation & Deactivation
 
     func activateEnteredKey() async {
-        let trimmedKey = licenseKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedKey = Self.sanitizeLicenseKey(licenseKeyInput)
+        if licenseKeyInput != trimmedKey {
+            licenseKeyInput = trimmedKey
+        }
         guard !trimmedKey.isEmpty else {
             setStatus(LicenseError.emptyKey.localizedDescription, isError: true)
             return
@@ -245,7 +261,9 @@ final class LicenseManager: ObservableObject {
                             tier: .pro,
                             lastValidatedAt: now
                         )
-                        try Self.saveStoredLicense(refreshed)
+                        if persistToDisk {
+                            try Self.saveStoredLicense(refreshed)
+                        }
                         self.storedLicense = refreshed
                         self.licenseKeyInput = trimmedKey
                         self.lastValidatedAt = now
@@ -267,7 +285,9 @@ final class LicenseManager: ObservableObject {
                 tier: .pro,
                 lastValidatedAt: now
             )
-            try Self.saveStoredLicense(license)
+            if persistToDisk {
+                try Self.saveStoredLicense(license)
+            }
             self.storedLicense = license
             self.licenseKeyInput = trimmedKey
             self.lastValidatedAt = now
@@ -371,7 +391,11 @@ final class LicenseManager: ObservableObject {
             lastValidatedAt: now
         )
         do {
-            try Self.saveStoredLicense(license)
+            if persistToDisk {
+                if persistToDisk {
+                try Self.saveStoredLicense(license)
+            }
+            }
             self.storedLicense = license
             self.licenseKeyInput = key
             self.lastValidatedAt = now
@@ -382,8 +406,19 @@ final class LicenseManager: ObservableObject {
         }
     }
 
+    nonisolated static func sanitizeLicenseKey(_ rawKey: String) -> String {
+        let normalizedDashes = rawKey
+            .replacingOccurrences(of: "\u{2013}", with: "-") // en dash –
+            .replacingOccurrences(of: "\u{2014}", with: "-") // em dash —
+            .replacingOccurrences(of: "\u{2212}", with: "-") // minus −
+            .replacingOccurrences(of: "\u{2010}", with: "-") // hyphen ‐
+            .replacingOccurrences(of: "\u{200B}", with: "")  // zero-width space
+            .replacingOccurrences(of: "\u{FEFF}", with: "")  // BOM
+        return normalizedDashes.filter { !$0.isWhitespace && !$0.isNewline }
+    }
+
     nonisolated static func verifyMasterKey(_ rawKey: String) -> Bool {
-        let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = sanitizeLicenseKey(rawKey)
         guard trimmed.hasPrefix(masterKeyPrefix) else { return false }
 
         let remainder = String(trimmed.dropFirst(masterKeyPrefix.count))
@@ -470,7 +505,9 @@ final class LicenseManager: ObservableObject {
                     tier: .pro,
                     lastValidatedAt: now
                 )
-                try? Self.saveStoredLicense(updated)
+                if persistToDisk {
+                    try? Self.saveStoredLicense(updated)
+                }
                 self.storedLicense = updated
                 self.lastValidatedAt = now
                 self.tier = .pro
@@ -504,7 +541,9 @@ final class LicenseManager: ObservableObject {
 
     private func resetToFree(message: String, isError: Bool) {
         stateEpoch += 1
-        Self.deleteStoredLicense()
+        if persistToDisk {
+            Self.deleteStoredLicense()
+        }
         storedLicense = nil
         lastValidatedAt = nil
         licenseKeyInput = ""
