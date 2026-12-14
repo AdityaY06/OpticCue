@@ -87,3 +87,10 @@ struct KBRetrievalResult: Sendable {
     let note: String?
     let latencyMs: Int
 }
+
+/// What the router gets from the Knowledge Base for one question.
+struct KBReferenceBundle: Sendable, Equatable {
+    let block: String
+    let labels: [String]
+    let passages: [String]
+}

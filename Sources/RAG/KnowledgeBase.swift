@@ -97,6 +97,10 @@ final class KnowledgeBase: ObservableObject {
     @Published private(set) var lastRetrieval: KBRetrievalResult?
     @Published private(set) var docs2mdReady: Bool = Docs2MDBridge.isReady
     @Published private(set) var isSettingUpEngine = false
+    /// Recent query embeddings: repeated or re-read questions skip the embedding round trip.
+    private var queryVectorCache: [String: [Float]] = [:]
+    private var queryVectorOrder: [String] = []
+    nonisolated static let queryVectorCacheLimit = 64
     /// 0...1 while importing several files; nil when idle.
     @Published private(set) var importProgress: Double?
 
@@ -388,7 +392,10 @@ final class KnowledgeBase: ObservableObject {
         var queryVector: [Float]?
         var note: String?
         if index.hasVectors {
-            if let embeddingKey {
+            let cacheKey = AnswerCache.normalizeOCRText(query)
+            if let cached = queryVectorCache[cacheKey] {
+                queryVector = cached
+            } else if let embeddingKey {
                 do {
                     queryVector = try await GeminiEmbedder.embed(
                         [query],
@@ -396,6 +403,13 @@ final class KnowledgeBase: ObservableObject {
                         apiKey: embeddingKey,
                         timeout: Self.queryEmbeddingTimeout
                     ).first
+                    if let queryVector {
+                        queryVectorCache[cacheKey] = queryVector
+                        queryVectorOrder.append(cacheKey)
+                        if queryVectorOrder.count > Self.queryVectorCacheLimit {
+                            queryVectorCache.removeValue(forKey: queryVectorOrder.removeFirst())
+                        }
+                    }
                 } catch {
                     note = "Embeddings unavailable (\(error.localizedDescription)) — fell back to BM25"
                 }
@@ -428,6 +442,12 @@ final class KnowledgeBase: ObservableObject {
     /// The `<reference_notes>` block plus the citation labels in [1], [2]... order, so the router can map the
     /// model's citations back onto real sources.
     func referenceContext(forQuestion question: String, slots: [LLMRouter.SlotCandidate]) async -> (block: String, labels: [String])? {
+        guard let bundle = await referenceBundle(forQuestion: question, slots: slots) else { return nil }
+        return (bundle.block, bundle.labels)
+    }
+
+    /// Prompt block, citation labels and raw passages (for checking answers against the notes).
+    func referenceBundle(forQuestion question: String, slots: [LLMRouter.SlotCandidate]) async -> KBReferenceBundle? {
         guard isEnabled, activeDocumentCount > 0 else { return nil }
         let retrieved = await retrieve(query: question, embeddingKey: Self.embeddingKey(from: slots))
         let result = KBRetrievalResult(
@@ -440,7 +460,11 @@ final class KnowledgeBase: ObservableObject {
         DiagnosticLog.shared.record(
             "KB: \(result.chunks.count) note(s) via \(result.mode == .hybrid ? "hybrid" : "BM25") in \(result.latencyMs)ms"
         )
-        return (Self.formatReferenceBlock(result.chunks), result.chunks.map(\.citationLabel))
+        return KBReferenceBundle(
+            block: Self.formatReferenceBlock(result.chunks),
+            labels: result.chunks.map(\.citationLabel),
+            passages: result.chunks.map(\.chunk.text)
+        )
     }
 
     /// Keeps chunks in rank order until the character budget is used (always at least the best one).

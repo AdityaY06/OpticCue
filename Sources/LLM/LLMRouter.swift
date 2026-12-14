@@ -419,15 +419,18 @@ enum LLMRouter {
         // Local RAG: ground the prompt in the user's own PDF / Markdown notes when relevant.
         let questionText = prepared.visualRows.map(\.fullText).joined(separator: "\n")
         var referenceLabels: [String] = []
+        var passages: [String] = []
         if !questionText.isEmpty,
-           let reference = await KnowledgeBase.shared.referenceContext(forQuestion: questionText, slots: config.slots) {
+           let reference = await KnowledgeBase.shared.referenceBundle(forQuestion: questionText, slots: config.slots) {
             await onStatusUpdate?("Grounding with your notes...")
             prepared = prepared.withVerificationHint(reference.block)
             referenceLabels = reference.labels
+            passages = reference.passages
         }
 
         var result = try await dispatchHybrid(
             prepared: prepared,
+            passages: passages,
             config: config,
             quotaEngine: quotaEngine,
             answerCache: answerCache,
@@ -443,6 +446,7 @@ enum LLMRouter {
 
     private static func dispatchHybrid(
         prepared: PreparedPromptInput,
+        passages: [String] = [],
         config: RouteRequestConfig,
         quotaEngine: QuotaEngine,
         answerCache: AnswerCache,
@@ -455,10 +459,22 @@ enum LLMRouter {
 
         let apiSlots = config.slots
         guard let localSlot = config.localSlot else {
-            return try await runWaterfall(prepared: prepared, slots: apiSlots, config: config, quotaEngine: quotaEngine, answerCache: answerCache, onStatusUpdate: onStatusUpdate)
+            let result = try await runWaterfall(prepared: prepared, slots: apiSlots, config: config, quotaEngine: quotaEngine, answerCache: answerCache, onStatusUpdate: onStatusUpdate)
+            return checkedAgainstNotes(result, passages: passages)
         }
 
         switch config.hybridMode {
+        case .smartFusion:
+            return try await runFusion(
+                prepared: prepared,
+                passages: passages,
+                apiSlots: apiSlots,
+                localSlot: localSlot,
+                config: config,
+                quotaEngine: quotaEngine,
+                answerCache: answerCache,
+                onStatusUpdate: onStatusUpdate
+            )
         case .apiOnly:
             return try await runWaterfall(prepared: prepared, slots: apiSlots, config: config, quotaEngine: quotaEngine, answerCache: answerCache, onStatusUpdate: onStatusUpdate)
         case .localOnly:
@@ -1516,7 +1532,8 @@ enum LLMRouter {
         systemPrompt: String,
         userPrompt: String,
         jpegData: Data?,
-        maxTokens: Int
+        maxTokens: Int,
+        schema: GeminiSchemaKind = .unified
     ) async throws -> RawHTTPResponse {
         let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedKey.isEmpty else {
@@ -1539,9 +1556,10 @@ enum LLMRouter {
                 endpointURL: endpointURL,
                 apiKey: trimmedKey,
                 systemPrompt: systemPrompt,
+                model: model,
                 parts: parts,
                 maxTokens: maxTokens,
-                includeResponseSchema: true
+                schema: schema
             )
         } catch let httpError as HTTPErrorWithHeaders where httpError.statusCode == 400 {
             let lower = httpError.message.lowercased()
@@ -1550,9 +1568,10 @@ enum LLMRouter {
                     endpointURL: endpointURL,
                     apiKey: trimmedKey,
                     systemPrompt: systemPrompt,
+                    model: model,
                     parts: parts,
                     maxTokens: maxTokens,
-                    includeResponseSchema: false
+                    schema: .none
                 )
             }
             throw httpError
@@ -1563,18 +1582,12 @@ enum LLMRouter {
         endpointURL: URL,
         apiKey: String,
         systemPrompt: String,
+        model: String,
         parts: [[String: Any]],
         maxTokens: Int,
-        includeResponseSchema: Bool
+        schema: GeminiSchemaKind
     ) async throws -> RawHTTPResponse {
-        var generationConfig: [String: Any] = [
-            "temperature": 0.1,
-            "maxOutputTokens": maxTokens,
-            "responseMimeType": "application/json"
-        ]
-        if includeResponseSchema {
-            generationConfig["responseSchema"] = geminiUnifiedSchema()
-        }
+        let generationConfig = geminiGenerationConfig(model: model, maxTokens: maxTokens, schema: schema)
 
         let body: [String: Any] = [
             "systemInstruction": [
@@ -1599,6 +1612,66 @@ enum LLMRouter {
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         return try await performRawHTTPRequest(request)
+    }
+
+    /// Which `responseSchema` a Gemini request carries.
+    enum GeminiSchemaKind: Sendable {
+        case unified
+        case code
+        case none
+    }
+
+    /// Gemini 3.5+ (3.5 Flash-Lite, 3.6, 3.8) and Gemini 4 models deprecate `temperature`, `topP` and `topK`;
+    /// newer generations reject them, so they are only sent to older models.
+    nonisolated static func geminiAcceptsSamplingParameters(model: String) -> Bool {
+        let name = model.lowercased()
+            .replacingOccurrences(of: "models/", with: "")
+            .trimmingCharacters(in: .whitespaces)
+        guard name.hasPrefix("gemini-") else { return true }
+        let versionPart = name.dropFirst("gemini-".count).prefix { $0.isNumber || $0 == "." }
+        guard let version = Double(versionPart) else { return false }
+        return version < 3.5
+    }
+
+    nonisolated static func geminiGenerationConfig(model: String, maxTokens: Int, schema: GeminiSchemaKind) -> [String: Any] {
+        var config: [String: Any] = [
+            "maxOutputTokens": maxTokens,
+            "responseMimeType": "application/json"
+        ]
+        if geminiAcceptsSamplingParameters(model: model) {
+            config["temperature"] = 0.1
+        }
+        switch schema {
+        case .unified: config["responseSchema"] = geminiUnifiedSchema()
+        case .code: config["responseSchema"] = geminiCodeSchema()
+        case .none: break
+        }
+        return config
+    }
+
+    nonisolated static func geminiCodeSchema() -> [String: Any] {
+        [
+            "type": "OBJECT",
+            "properties": [
+                "task_type": ["type": "STRING", "enum": ["web_dev_ide", "dsa_code_ide"]],
+                "language": ["type": "STRING"],
+                "code": ["type": "STRING"],
+                "files": [
+                    "type": "ARRAY",
+                    "items": [
+                        "type": "OBJECT",
+                        "properties": [
+                            "filename": ["type": "STRING"],
+                            "code": ["type": "STRING"]
+                        ],
+                        "required": ["filename", "code"]
+                    ]
+                ],
+                "reasoning": ["type": "STRING"],
+                "citations": ["type": "ARRAY", "items": ["type": "STRING"]]
+            ],
+            "required": ["task_type", "reasoning"]
+        ]
     }
 
     private nonisolated static func geminiUnifiedSchema() -> [String: Any] {
@@ -1801,9 +1874,11 @@ enum LLMRouter {
     ) async throws -> RawHTTPResponse {
         var body: [String: Any] = [
             "model": model,
-            "temperature": 0.1,
             "messages": messages
         ]
+        if !(provider == .openAICompatible && model.lowercased().hasPrefix("gemini-") && !geminiAcceptsSamplingParameters(model: model)) {
+            body["temperature"] = 0.1
+        }
         if useMaxCompletionTokens {
             body["max_completion_tokens"] = maxTokens
         } else {
@@ -2029,5 +2104,224 @@ enum LLMRouter {
     private nonisolated static func isLocalHostURL(_ url: URL) -> Bool {
         guard let host = url.host?.lowercased() else { return false }
         return host == "localhost" || host == "127.0.0.1" || host == "::1"
+    }
+}
+
+// MARK: - Structured Completions (coding tasks, self-heal repairs)
+
+extension LLMRouter {
+    struct StructuredCompletion: Sendable {
+        let text: String
+        let providerName: String
+        let modelName: String
+        let latencyMs: Int
+    }
+
+    /// Sends one prompt down the given slots in order (each slot's model, then its fallback model) and returns
+    /// the first non-empty completion. Quota, cooldowns and rate limits are recorded like the answer waterfall.
+    static func completeStructured(
+        slots: [SlotCandidate],
+        systemPrompt: String,
+        userPrompt: String,
+        jpegData: Data?,
+        maxTokens: Int,
+        geminiSchema: GeminiSchemaKind,
+        quotaEngine: QuotaEngine,
+        onStatusUpdate: LLMClient.StatusHandler? = nil
+    ) async throws -> StructuredCompletion {
+        await quotaEngine.syncConfiguredSlots(slots)
+        var lastError: Error = LLMClient.LLMError.invalidResponse("No enabled API slots configured in Settings")
+        var triedAny = false
+
+        for slot in slots where slot.isEnabled && slotHasUsableCredentials(slot) {
+            guard await quotaEngine.isSlotAvailable(slot.id) else { continue }
+            let primary = slot.modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fallback = slot.fallbackModelName.trimmingCharacters(in: .whitespacesAndNewlines)
+            var models = [primary]
+            if !fallback.isEmpty && fallback != primary { models.append(fallback) }
+
+            for model in models where !model.isEmpty {
+                try Task.checkCancellation()
+                triedAny = true
+                await onStatusUpdate?("Solving via \(slot.name) · \(AppState.friendlyModelDisplayName(model))...")
+                let start = ContinuousClock.now
+                do {
+                    let parsed: ParsedCompletion
+                    let headers: [String: String]
+                    if isAnthropicRequest(slot: slot) {
+                        let response = try await postAnthropic(baseURL: slot.baseURL, model: model, apiKey: slot.apiKey, systemPrompt: systemPrompt, userPrompt: userPrompt, jpegData: jpegData, maxTokens: maxTokens)
+                        parsed = try extractAnthropicCompletion(from: response.data)
+                        headers = response.headers
+                    } else if slot.provider == .gemini {
+                        let response = try await postGemini(baseURL: slot.baseURL, model: model, apiKey: slot.apiKey, systemPrompt: systemPrompt, userPrompt: userPrompt, jpegData: jpegData, maxTokens: maxTokens, schema: geminiSchema)
+                        parsed = try extractGeminiCompletion(from: response.data)
+                        headers = response.headers
+                    } else {
+                        let response = try await postOpenAICompatible(provider: slot.provider, baseURL: slot.baseURL, model: model, apiKey: slot.apiKey, systemPrompt: systemPrompt, userPrompt: userPrompt, jpegData: jpegData, maxTokens: maxTokens)
+                        parsed = try extractOpenAICompletion(from: response.data)
+                        headers = response.headers
+                    }
+                    guard !parsed.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        throw LLMClient.LLMError.invalidResponse("Empty completion")
+                    }
+                    await quotaEngine.recordSuccess(
+                        for: slot,
+                        headers: headers,
+                        inputTokens: parsed.inputTokens,
+                        outputTokens: parsed.outputTokens,
+                        explicitCostUSD: parsed.explicitCostUSD
+                    )
+                    return StructuredCompletion(
+                        text: parsed.text,
+                        providerName: slot.provider.shortName,
+                        modelName: model,
+                        latencyMs: elapsedMilliseconds(since: start)
+                    )
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch let httpError as HTTPErrorWithHeaders {
+                    lastError = httpError
+                    if httpError.statusCode == 429 || httpError.statusCode == 503 {
+                        _ = await quotaEngine.recordRateLimitOrBusy(
+                            for: slot,
+                            statusCode: httpError.statusCode,
+                            headers: httpError.headers,
+                            errorBody: httpError.body,
+                            errorMessage: httpError.message
+                        )
+                        if httpError.statusCode == 429 { break } // this key is cooling down: try the next slot
+                    }
+                } catch {
+                    lastError = error
+                }
+            }
+        }
+        if !triedAny {
+            throw LLMClient.LLMError.httpError(429, "No API slot is available right now (cooldown or quota)")
+        }
+        throw lastError
+    }
+}
+
+// MARK: - Smart Fusion (notes + on-device + API)
+
+extension LLMRouter {
+    private enum FusionOutcome: Sendable {
+        case api(Result<LLMClient.GroundingResult, Error>)
+        case local(Result<LLMClient.GroundingResult, Error>)
+        case grace
+    }
+
+    nonisolated static func evidenceSupport(of result: LLMClient.GroundingResult, passages: [String]) -> Double {
+        EvidenceScorer.support(
+            answer: EvidenceScorer.answerText(selectedOptions: result.selectedOptions, inputText: result.inputText),
+            passages: passages
+        )
+    }
+
+    /// Raises confidence when the user's notes back the answer.
+    private nonisolated static func checkedAgainstNotes(_ result: LLMClient.GroundingResult, passages: [String]) -> LLMClient.GroundingResult {
+        guard !passages.isEmpty, !result.wasCacheHit else { return result }
+        let support = evidenceSupport(of: result, passages: passages)
+        let adjusted = FusionPolicy.adjustedConfidence(result.confidence, support: support, hasNotes: true)
+        guard adjusted != result.confidence else { return result }
+        return annotate(result, notice: "Confirmed by your notes", confidence: adjusted)
+    }
+
+    /// Runs the on-device model and the API at once. A local answer the notes confirm is used immediately;
+    /// a confident API answer is used immediately; otherwise both are weighed with note evidence.
+    private static func runFusion(
+        prepared: PreparedPromptInput,
+        passages: [String],
+        apiSlots: [SlotCandidate],
+        localSlot: SlotCandidate,
+        config: RouteRequestConfig,
+        quotaEngine: QuotaEngine,
+        answerCache: AnswerCache,
+        onStatusUpdate: LLMClient.StatusHandler?
+    ) async throws -> LLMClient.GroundingResult {
+        await onStatusUpdate?(passages.isEmpty ? "Smart Fusion: on-device + API..." : "Smart Fusion: notes + on-device + API...")
+        let hasNotes = !passages.isEmpty
+        return try await withThrowingTaskGroup(of: FusionOutcome.self) { group in
+            group.addTask {
+                do {
+                    return .api(.success(try await runWaterfall(prepared: prepared, slots: apiSlots, config: config, quotaEngine: quotaEngine, answerCache: answerCache, onStatusUpdate: nil)))
+                } catch {
+                    return .api(.failure(error))
+                }
+            }
+            group.addTask {
+                do {
+                    return .local(.success(try await runWaterfall(prepared: prepared, slots: [localSlot], config: config, quotaEngine: quotaEngine, answerCache: answerCache, onStatusUpdate: nil)))
+                } catch {
+                    return .local(.failure(error))
+                }
+            }
+
+            var apiResult: Result<LLMClient.GroundingResult, Error>?
+            var localResult: Result<LLMClient.GroundingResult, Error>?
+            var graceStarted = false
+
+            for try await outcome in group {
+                switch outcome {
+                case .api(let result):
+                    apiResult = result
+                case .local(let result):
+                    localResult = result
+                case .grace:
+                    if case .success(let api)? = apiResult {
+                        group.cancelAll()
+                        return annotate(checkedAgainstNotes(api, passages: passages), notice: "On-device model still thinking — used API")
+                    }
+                    continue
+                }
+
+                // Local finished first and the notes back it: answer now, skip waiting for the network.
+                if case .success(let local)? = localResult, apiResult == nil {
+                    let support = evidenceSupport(of: local, passages: passages)
+                    if FusionPolicy.acceptLocalEarly(localConfidence: local.confidence, support: support, hasNotes: hasNotes) {
+                        group.cancelAll()
+                        return annotate(local, notice: "On-device answer confirmed by your notes", confidence: min(1, local.confidence + 0.05))
+                    }
+                }
+
+                if case .success(let api)? = apiResult {
+                    if case .success(let local)? = localResult {
+                        group.cancelAll()
+                        let decision = FusionPolicy.choose(
+                            apiConfidence: api.confidence,
+                            apiSupport: evidenceSupport(of: api, passages: passages),
+                            localConfidence: local.confidence,
+                            localSupport: evidenceSupport(of: local, passages: passages),
+                            agree: answersAgree(api, local)
+                        )
+                        return annotate(decision.pick == .api ? api : local, notice: decision.note, confidence: decision.confidence)
+                    }
+                    if localResult != nil || FusionPolicy.acceptAPIEarly(apiConfidence: api.confidence) {
+                        group.cancelAll()
+                        return checkedAgainstNotes(api, passages: passages)
+                    }
+                    if !graceStarted {
+                        graceStarted = true
+                        group.addTask {
+                            try? await Task.sleep(for: .seconds(FusionPolicy.localGraceSeconds))
+                            return .grace
+                        }
+                    }
+                }
+
+                // The API failed: the local answer (if any) is the result.
+                if case .failure? = apiResult, case .success(let local)? = localResult {
+                    group.cancelAll()
+                    return annotate(local, notice: "API unavailable — answered on-device", confidence: FusionPolicy.adjustedConfidence(local.confidence, support: evidenceSupport(of: local, passages: passages), hasNotes: hasNotes))
+                }
+                if case .failure(let apiError)? = apiResult, case .failure? = localResult {
+                    throw apiError
+                }
+            }
+            if case .success(let api)? = apiResult { return checkedAgainstNotes(api, passages: passages) }
+            if case .success(let local)? = localResult { return local }
+            throw LLMClient.LLMError.invalidResponse("Neither the API nor the on-device model answered")
+        }
     }
 }

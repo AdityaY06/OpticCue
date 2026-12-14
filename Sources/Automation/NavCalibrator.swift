@@ -176,9 +176,15 @@ enum NavCalibrator {
     // MARK: - Destructive Button Guard
 
     nonisolated static let destructiveKeywords: [String] = [
+        "finish session",
+        "end session",
         "end exam",
         "end test",
         "sign out",
+        "log out",
+        "exit",
+        "leave",
+        "quit",
         "finish",
         "submit",
         "reset",

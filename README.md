@@ -7,6 +7,15 @@
 
 Native macOS menu-bar vision overlay built with **Swift 6**, **ScreenCaptureKit**, **Apple Vision OCR**, and multi-provider LLM grounding (Gemini, Groq, OpenRouter, Mistral, Anthropic, any OpenAI-compatible endpoint, and on-device Gemma via Ollama).
 
+## What's New in v2.4.0
+
+- **Smart AutoPilot for coding:** detects web-dev IDEs (multi-file), algorithm IDEs (Python / C++ / Java / JS / TS), MCQs and text answers in mixed sessions, and follows the on-screen `X/N` counter across sections.
+- **Reads the whole problem:** reopens the Description tab, scroll-stitches statements that overflow, copies the starter code exactly and keeps its function signatures.
+- **Run → read results → self-heal:** clicks the question's own Run / Submit (opt-in, on by default), parses scores, wrong answers, tracebacks and missing selectors, and repairs the code up to 2 times. Finish, Exit, Reset, Clear, Leave and Sign out are never clicked.
+- **Smart Fusion (new default):** your notes, the on-device model and the API run together — a local answer your notes confirm is used instantly; otherwise answers are weighed by confidence and note evidence.
+- **Per-task model routing:** fast models for MCQs, Gemini 4 Hydrogen → 3.8 Flash → 3.5 Flash-Lite for code; Gemini 3.5+ requests no longer send deprecated temperature/topP/topK.
+- Optional "Skip already completed questions" to save time and quota.
+
 ## What's New in v2.3.0
 
 - **Redesigned app:** a colourful menu-bar popover with mode tiles, a one-tap action button, a live answer card (confidence ring, copy, sources) and session stats.
@@ -31,7 +40,7 @@ brew install --cask AdityaY06/tap/opticcue
 
 ## Manual `.dmg` Install
 
-1. Download `OpticCue-2.3.0.dmg` from [GitHub Releases](https://github.com/AdityaY06/OpticCue-Releases/releases/latest) and drag **OpticCue** into **Applications**.
+1. Download `OpticCue-2.4.0.dmg` from [GitHub Releases](https://github.com/AdityaY06/OpticCue-Releases/releases/latest) and drag **OpticCue** into **Applications**.
 2. Clear the macOS quarantine flag once in Terminal:
 
 ~~~bash

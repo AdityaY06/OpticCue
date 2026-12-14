@@ -136,6 +136,36 @@ enum AccessibilityHelper {
         try await Task.sleep(for: .milliseconds(30))
     }
 
+    /// Scrolls the view under `point` by `lines` (negative = down) in small steps, so web panes scroll smoothly.
+    static func postScroll(at point: CGPoint, lines: Int32, step: Int32 = 6) async throws {
+        CGWarpMouseCursorPosition(point)
+        CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+        let source = CGEventSource(stateID: .hidSystemState)
+        if let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) {
+            move.post(tap: .cghidEventTap)
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        var remaining = lines
+        let stepSize = max(1, abs(step))
+        while remaining != 0 {
+            try Task.checkCancellation()
+            let delta = remaining < 0 ? max(remaining, -stepSize) : min(remaining, stepSize)
+            if let scroll = CGEvent(
+                scrollWheelEvent2Source: source,
+                units: .line,
+                wheelCount: 1,
+                wheel1: delta,
+                wheel2: 0,
+                wheel3: 0
+            ) {
+                scroll.location = point
+                scroll.post(tap: .cghidEventTap)
+            }
+            remaining -= delta
+            try await Task.sleep(for: .milliseconds(35))
+        }
+    }
+
     static func postKeyCombo(virtualKey: CGKeyCode, flags: CGEventFlags = []) async throws {
         let source = CGEventSource(stateID: .hidSystemState)
         if let down = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: true) {

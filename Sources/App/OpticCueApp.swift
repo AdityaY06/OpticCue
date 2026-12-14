@@ -8,7 +8,7 @@ enum AppBrand {
     static let githubURL = URL(string: "https://github.com/AdityaY06/OpticCue")!
 
     static var version: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.3.0"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.4.0"
     }
 }
 
@@ -704,6 +704,12 @@ final class AppCoordinator: ObservableObject {
 
             self.navController?.hideForArmedMode()
 
+            // Load the on-device model into memory now, so its first answer is not slowed by a cold start.
+            if self.appState.hybridMode.usesLocal, let local = self.appState.localSlotCandidate {
+                let tag = local.modelName
+                Task { await OllamaRuntime.shared.warmUp(tag) }
+            }
+
             var startingQuestion = self.automationEngine.stateMachine.currentQuestionIndex
             var questionProgress: NavCalibrator.QuestionProgress? = nil
 
@@ -1343,6 +1349,36 @@ private struct SettingsView: View {
                     Spacer()
                     HelpTipButton(
                         text: "Off by default for safety: OpticCue pauses if any click lands within 40pt of Finish, Submit, End Exam, End Test, Sign out, Reset, or Clear."
+                    )
+                }
+            }
+
+            Section("Smart AutoPilot · Coding IDEs") {
+                HStack {
+                    Toggle("Auto-Run & Self-Heal", isOn: $appState.autoRunSelfHeal)
+                    Spacer()
+                    HelpTipButton(
+                        text: "In web-dev and coding IDEs, AutoPilot clicks the question's own Run / Submit, reads the results, and asks the AI to fix failing checks. Finish, Exit, Reset, Clear, Leave and Sign out are never clicked, and top-bar buttons are ignored."
+                    )
+                }
+                Stepper(
+                    "Repair attempts per question: \(appState.maxSelfHealRetries)",
+                    value: $appState.maxSelfHealRetries,
+                    in: 0...5
+                )
+                .disabled(!appState.autoRunSelfHeal)
+                HStack {
+                    Toggle("Skip already completed questions", isOn: $appState.skipCompletedQuestions)
+                    Spacer()
+                    HelpTipButton(
+                        text: "If a question already shows best 100/100, Accepted, or a saved answer, AutoPilot moves on without calling the AI, saving time and quota."
+                    )
+                }
+                HStack {
+                    Toggle("Smart per-task model routing", isOn: $appState.smartTaskRouting)
+                    Spacer()
+                    HelpTipButton(
+                        text: "MCQ and short answers use a fast model (Gemini 3.5 Flash-Lite); code and repairs use the strongest coding model (Gemini 4 Hydrogen → 3.8 Flash → 3.5 Flash-Lite). Max Accuracy always keeps your own order."
                     )
                 }
             }

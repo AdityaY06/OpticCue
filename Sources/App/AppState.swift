@@ -135,6 +135,7 @@ final class AppState: ObservableObject {
 
     /// How the on-device model and the API waterfall work together.
     enum HybridMode: String, CaseIterable, Identifiable, Sendable {
+        case smartFusion
         case apiOnly
         case localOnly
         case localFirst
@@ -146,6 +147,7 @@ final class AppState: ObservableObject {
 
         var displayName: String {
             switch self {
+            case .smartFusion: return "Smart Fusion (fastest + most accurate)"
             case .apiOnly: return "API only"
             case .localOnly: return "On-device only"
             case .localFirst: return "On-device first, API backup"
@@ -157,6 +159,7 @@ final class AppState: ObservableObject {
 
         var detail: String {
             switch self {
+            case .smartFusion: return "Notes, on-device and API run together: a local answer your notes confirm is used instantly; otherwise the API decides, checked against your notes and the local model."
             case .apiOnly: return "Only the API waterfall answers."
             case .localOnly: return "Fully offline and free; no API calls."
             case .localFirst: return "Saves API quota; the API steps in if the local model fails."
@@ -350,6 +353,10 @@ final class AppState: ObservableObject {
         static let freeModelsOnly = "opticcue.freeModelsOnly"
         static let settingsPane = "opticcue.settingsPane"
         static let notifyOnAutomationEvents = "opticcue.notifyOnAutomationEvents"
+        static let autoRunSelfHeal = "opticcue.autoRunSelfHeal"
+        static let maxSelfHealRetries = "opticcue.maxSelfHealRetries"
+        static let skipCompletedQuestions = "opticcue.skipCompletedQuestions"
+        static let smartTaskRouting = "opticcue.smartTaskRouting"
         static let localModelName = "opticcue.localModelName"
         static let hybridMode = "opticcue.hybridMode"
         static let inputPinY = "opticcue.inputPinY"
@@ -516,6 +523,21 @@ final class AppState: ObservableObject {
     @AppStorage(DefaultsKey.notifyOnAutomationEvents) var notifyOnAutomationEvents: Bool = true {
         willSet { objectWillChange.send() }
     }
+    /// Coding IDEs: click the per-question Run / Submit, read the results and repair failing code.
+    @AppStorage(DefaultsKey.autoRunSelfHeal) var autoRunSelfHeal: Bool = true {
+        willSet { objectWillChange.send() }
+    }
+    @AppStorage(DefaultsKey.maxSelfHealRetries) var maxSelfHealRetries: Int = 2 {
+        willSet { objectWillChange.send() }
+    }
+    /// Skip questions that already show a passing / saved state instead of re-solving them.
+    @AppStorage(DefaultsKey.skipCompletedQuestions) var skipCompletedQuestions: Bool = false {
+        willSet { objectWillChange.send() }
+    }
+    /// Fast models for MCQ / short answers, the strongest coding model for code and repairs.
+    @AppStorage(DefaultsKey.smartTaskRouting) var smartTaskRouting: Bool = true {
+        willSet { objectWillChange.send() }
+    }
     /// Which Settings section is showing; the popover sets it to deep-link (e.g. "Connect a provider").
     @AppStorage(DefaultsKey.settingsPane) var settingsPane: SettingsPane = .overview {
         willSet { objectWillChange.send() }
@@ -524,7 +546,7 @@ final class AppState: ObservableObject {
     @AppStorage(DefaultsKey.localModelName) var localModelName: String = "" {
         willSet { objectWillChange.send() }
     }
-    @AppStorage(DefaultsKey.hybridMode) var hybridMode: HybridMode = .apiOnly {
+    @AppStorage(DefaultsKey.hybridMode) var hybridMode: HybridMode = .smartFusion {
         willSet { objectWillChange.send() }
     }
     @Published var apiKeyInput: String = ""
@@ -551,6 +573,8 @@ final class AppState: ObservableObject {
     @Published var activeQuestionNumber: Int = 1
     @Published var activeTotalQuestions: Int? = nil
     @Published var activeModelDisplayName: String = "Gemini 3.5 Flash-Lite"
+    /// What Smart AutoPilot recognised on the current screen ("MCQ", "Coding IDE", ...).
+    @Published var activeTaskLabel: String?
     @Published var navPreviewBadgeText: String = "Tip: Shrink tightly around numbers 1..15 OR only around the '>' button"
     @Published var navPreviewIsReady: Bool = false
     @Published var navPreviewPlan: NavCalibrator.NavPlan? = nil

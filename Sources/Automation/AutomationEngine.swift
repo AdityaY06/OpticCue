@@ -54,6 +54,16 @@ final class AutomationEngine: ObservableObject {
             state = .running
         }
 
+        /// Adopts an on-screen `X/N` counter (the source of truth in mixed WEB DEV / CODING / QUIZ sessions).
+        mutating func syncProgress(current: Int, total: Int, keepManualTotal: Bool) {
+            guard current >= 1, total >= current else { return }
+            currentQuestionIndex = current
+            if !keepManualTotal {
+                totalQuestions = total
+                navPlan = navPlan?.withTotalQuestions(total)
+            }
+        }
+
         mutating func resumeSession() {
             guard state == .paused else { return }
             pausedReason = nil
@@ -417,149 +427,231 @@ final class AutomationEngine: ObservableObject {
                     }
                 }
 
-                appState.lastCapture = captured
+                // Smart AutoPilot: classify the screen, follow the on-screen X/N counter, and route coding IDEs
+                // to the read → write → run → self-heal workflow.
+                let screenLines = await Self.screenLines(in: captured.cgImage)
+                let classification = ScreenTaskClassifier.classify(screenLines)
+                if let progress = ScreenTaskClassifier.parseSlashProgress(preSolveText),
+                   progress.current != stateMachine.currentQuestionIndex || progress.total != stateMachine.totalQuestions {
+                    stateMachine.syncProgress(
+                        current: progress.current,
+                        total: progress.total,
+                        keepManualTotal: appState.totalQuestionsOverride != nil
+                    )
+                    appState.activeQuestionNumber = stateMachine.currentQuestionIndex
+                    appState.activeTotalQuestions = stateMachine.totalQuestions
+                }
+                appState.activeTaskLabel = classification.task.displayName
 
-                let slots = waterfallSlotsProvider()
-                let routeConfig = LLMRouter.RouteRequestConfig(
-                    assistanceMode: assistanceMode,
-                    groundingMode: appState.groundingMode,
-                    fullRowHighlight: appState.fullRowHighlight,
-                    enableLowConfidenceVerification: appState.accuracyPreset == .maxAccuracy,
-                    slots: slots,
-                    hybridMode: appState.hybridMode,
-                    localSlot: appState.localSlotCandidate
-                )
+                var solvedNormalized = preSolveNormalized
+                var handledOutsideRouter = false
 
-                let result = try await LLMRouter.solveAndGround(
-                    image: captured.cgImage,
-                    config: routeConfig,
-                    quotaEngine: quotaEngine,
-                    answerCache: answerCache
-                ) { message in
-                    await MainActor.run {
-                        guard !Task.isCancelled else { return }
-                        appState.isRetrying = true
-                        appState.lastFailoverNotice = message.contains("Failover") ? message : appState.lastFailoverNotice
-                        appState.statusMessage = "\(progressLabel): \(message)"
+                if assistanceMode == .autoPilot && classification.task.isCoding {
+                    handledOutsideRouter = true
+                    appState.lastCapture = captured
+                    let snapshot = ScreenSnapshot(
+                        capture: captured,
+                        lines: screenLines,
+                        classification: classification,
+                        hash: Self.croppedDHash(of: captured.cgImage),
+                        quartzRect: AccessibilityHelper.quartzRect(fromAppKitRect: captured.screenRect, primaryDisplayHeight: target.primaryDisplayHeight)
+                    )
+                    let outcome = try await runCodingTask(
+                        initial: snapshot,
+                        context: CodingRunContext(
+                            target: target,
+                            progressLabel: progressLabel,
+                            appState: appState,
+                            quotaEngine: quotaEngine,
+                            slots: waterfallSlotsProvider(),
+                            liveFrameBuffer: liveFrameBuffer,
+                            captureTargetProvider: captureTargetProvider
+                        )
+                    )
+                    try Task.checkCancellation()
+                    appState.isCapturing = false
+                    appState.isLoading = false
+                    appState.isRetrying = false
+                    let fileNames = outcome.solution?.files.map(\.filename).joined(separator: ", ") ?? "—"
+                    appState.lastAnswerSummary = outcome.skipped ? outcome.summary : "\(classification.task.displayName) · \(outcome.summary)"
+                    appState.lastReasoning = outcome.solution?.reasoning
+                    appState.lastCitations = outcome.solution?.citations ?? []
+                    appState.lastConfidence = outcome.bestFraction ?? (outcome.passed == true ? 1 : 0.7)
+                    appState.lastLatencyMs = outcome.solution?.latencyMs
+                    if let model = outcome.solution?.modelName, !model.isEmpty {
+                        appState.activeModelDisplayName = AppState.friendlyModelDisplayName(model)
                     }
-                }
-                try Task.checkCancellation()
-                try checkPauseAndMouseMove()
-
-                appState.isCapturing = false
-                appState.isLoading = false
-                appState.isRetrying = false
-                appState.lastReasoning = result.reasoning
-                appState.lastCitations = result.citations
-                appState.lastAnswerSummary = result.optionsSummary
-                appState.lastConfidence = result.confidence
-                appState.lastLatencyMs = result.latencyMs
-                appState.lastFailoverNotice = result.failoverNotice
-                if let servedModel = result.servedModelName, !servedModel.isEmpty {
-                    appState.activeModelDisplayName = AppState.friendlyModelDisplayName(servedModel)
-                }
-
-                appState.appendSessionEntry(
-                    AppState.SessionLogEntry(
-                        questionNumber: currentIndex,
-                        questionSnippet: result.questionSnippet ?? "Question \(currentIndex)",
-                        pickedAnswers: result.optionsSummary ?? "—",
-                        reasoning: result.reasoning ?? "No reasoning provided",
-                        confidence: result.confidence,
-                        providerName: result.servedProviderName ?? appState.provider.shortName,
-                        modelName: result.servedModelName ?? appState.modelName,
-                        latencyMs: result.latencyMs ?? 0,
-                        citations: result.citations
+                    appState.appendSessionEntry(
+                        AppState.SessionLogEntry(
+                            questionNumber: stateMachine.currentQuestionIndex,
+                            questionSnippet: String(classification.task.displayName + " · " + (screenLines.first?.text ?? "Question")).prefix(120).description,
+                            pickedAnswers: outcome.skipped ? outcome.summary : "\(fileNames) · \(outcome.summary)",
+                            reasoning: outcome.solution?.reasoning ?? outcome.summary,
+                            confidence: outcome.bestFraction ?? 0.7,
+                            providerName: outcome.solution?.providerName ?? "—",
+                            modelName: outcome.solution?.modelName ?? "—",
+                            latencyMs: outcome.solution?.latencyMs ?? 0,
+                            citations: outcome.solution?.citations ?? []
+                        )
                     )
-                )
+                    DiagnosticLog.shared.record("\(progressLabel): \(classification.task.rawValue) → \(outcome.summary)")
+                } else if appState.skipCompletedQuestions,
+                          ScreenTaskClassifier.isAlreadyCompleted(screenLines, task: classification.task) {
+                    handledOutsideRouter = true
+                    appState.isCapturing = false
+                    appState.isLoading = false
+                    appState.statusMessage = "\(progressLabel): Already answered — skipping"
+                    DiagnosticLog.shared.record("\(progressLabel): already completed — skipped without an AI call")
+                }
 
-                // Low-confidence safety guardrail (< 0.70): highlight amber & pause for manual verification.
-                if result.confidence < Self.minimumConfidenceThreshold {
-                    let pct = Int((result.confidence * 100).rounded())
-                    let reason = "Paused: Low confidence (\(pct)%) — verify highlighted answer"
-                    triggerManualReviewPause(
-                        result: result,
-                        reason: reason,
-                        appState: appState,
-                        onScheduleAnswerDismiss: onScheduleAnswerDismiss
+                if !handledOutsideRouter {
+                    appState.lastCapture = captured
+
+                    let baseSlots = waterfallSlotsProvider()
+                    let slots = appState.smartTaskRouting && appState.accuracyPreset != .maxAccuracy
+                        ? TaskModelRouter.route(baseSlots, tier: .fast)
+                        : baseSlots
+                    let routeConfig = LLMRouter.RouteRequestConfig(
+                        assistanceMode: assistanceMode,
+                        groundingMode: appState.groundingMode,
+                        fullRowHighlight: appState.fullRowHighlight,
+                        enableLowConfidenceVerification: appState.accuracyPreset == .maxAccuracy,
+                        slots: slots,
+                        hybridMode: appState.hybridMode,
+                        localSlot: appState.localSlotCandidate
                     )
-                    return
-                }
 
-                withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                    appState.highlightRects = result.highlightRects
-                    appState.answerBadgeText = result.badgeText
-                }
+                    let result = try await LLMRouter.solveAndGround(
+                        image: captured.cgImage,
+                        config: routeConfig,
+                        quotaEngine: quotaEngine,
+                        answerCache: answerCache
+                    ) { message in
+                        await MainActor.run {
+                            guard !Task.isCancelled else { return }
+                            appState.isRetrying = true
+                            appState.lastFailoverNotice = message.contains("Failover") ? message : appState.lastFailoverNotice
+                            appState.statusMessage = "\(progressLabel): \(message)"
+                        }
+                    }
+                    try Task.checkCancellation()
+                    try checkPauseAndMouseMove()
 
-                let questionQuartzRect = AccessibilityHelper.quartzRect(
-                    fromAppKitRect: captured.screenRect,
-                    primaryDisplayHeight: target.primaryDisplayHeight
-                )
+                    appState.isCapturing = false
+                    appState.isLoading = false
+                    appState.isRetrying = false
+                    appState.lastReasoning = result.reasoning
+                    appState.lastCitations = result.citations
+                    appState.lastAnswerSummary = result.optionsSummary
+                    appState.lastConfidence = result.confidence
+                    appState.lastLatencyMs = result.latencyMs
+                    appState.lastFailoverNotice = result.failoverNotice
+                    if let servedModel = result.servedModelName, !servedModel.isEmpty {
+                        appState.activeModelDisplayName = AppState.friendlyModelDisplayName(servedModel)
+                    }
 
-                let effectiveExecution = resolveExecutionAction(
-                    assistanceMode: assistanceMode,
-                    solvedMode: result.solvedMode
-                )
+                    appState.appendSessionEntry(
+                        AppState.SessionLogEntry(
+                            questionNumber: currentIndex,
+                            questionSnippet: result.questionSnippet ?? "Question \(currentIndex)",
+                            pickedAnswers: result.optionsSummary ?? "—",
+                            reasoning: result.reasoning ?? "No reasoning provided",
+                            confidence: result.confidence,
+                            providerName: result.servedProviderName ?? appState.provider.shortName,
+                            modelName: result.servedModelName ?? appState.modelName,
+                            latencyMs: result.latencyMs ?? 0,
+                            citations: result.citations
+                        )
+                    )
 
-                switch effectiveExecution {
-                case .mcq:
-                    guard !result.highlightRects.isEmpty else {
+                    // Low-confidence safety guardrail (< 0.70): highlight amber & pause for manual verification.
+                    if result.confidence < Self.minimumConfidenceThreshold {
+                        let pct = Int((result.confidence * 100).rounded())
+                        let reason = "Paused: Low confidence (\(pct)%) — verify highlighted answer"
                         triggerManualReviewPause(
                             result: result,
-                            reason: "Paused: No option box grounded",
+                            reason: reason,
                             appState: appState,
                             onScheduleAnswerDismiss: onScheduleAnswerDismiss
                         )
                         return
                     }
-                    appState.automationProgressText = "\(progressLabel) · Clicking..."
-                    appState.statusMessage = "\(progressLabel): Selecting \(result.optionsSummary ?? "option")"
-                    try await performAutoMCQClicks(
-                        highlightRects: result.highlightRects,
-                        inQuartzRect: questionQuartzRect,
-                        allowSubmitClicks: appState.allowSubmitClicks
-                    )
 
-                case .textInput:
-                    let textToEnter = (result.inputText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
-                        ? result.inputText!.trimmingCharacters(in: .whitespacesAndNewlines)
-                        : (result.optionsSummary ?? "")
-                    guard !textToEnter.isEmpty else {
-                        triggerManualReviewPause(
-                            result: result,
-                            reason: "Paused: Empty input answer",
-                            appState: appState,
-                            onScheduleAnswerDismiss: onScheduleAnswerDismiss
-                        )
-                        return
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                        appState.highlightRects = result.highlightRects
+                        appState.answerBadgeText = result.badgeText
                     }
 
-                    guard let fieldPoint = resolveInputFieldPoint(
-                        result: result,
-                        pin: appState.inputPinNormalized,
-                        inQuartzRect: questionQuartzRect
-                    ) else {
-                        triggerManualReviewPause(
-                            result: result,
-                            reason: "Paused: Input field not found",
-                            appState: appState,
-                            onScheduleAnswerDismiss: onScheduleAnswerDismiss
-                        )
-                        return
-                    }
-
-                    appState.automationProgressText = "\(progressLabel) · Typing..."
-                    appState.statusMessage = "\(progressLabel): Entering answer"
-                    try await performAutoInput(
-                        text: textToEnter,
-                        fieldPoint: fieldPoint,
-                        isUserPinned: appState.inputPinNormalized != nil,
-                        simulateKeystrokes: appState.simulateKeystrokes,
-                        allowSubmitClicks: appState.allowSubmitClicks
+                    let questionQuartzRect = AccessibilityHelper.quartzRect(
+                        fromAppKitRect: captured.screenRect,
+                        primaryDisplayHeight: target.primaryDisplayHeight
                     )
+
+                    let effectiveExecution = resolveExecutionAction(
+                        assistanceMode: assistanceMode,
+                        solvedMode: result.solvedMode
+                    )
+
+                    switch effectiveExecution {
+                    case .mcq:
+                        guard !result.highlightRects.isEmpty else {
+                            triggerManualReviewPause(
+                                result: result,
+                                reason: "Paused: No option box grounded",
+                                appState: appState,
+                                onScheduleAnswerDismiss: onScheduleAnswerDismiss
+                            )
+                            return
+                        }
+                        appState.automationProgressText = "\(progressLabel) · Clicking..."
+                        appState.statusMessage = "\(progressLabel): Selecting \(result.optionsSummary ?? "option")"
+                        try await performAutoMCQClicks(
+                            highlightRects: result.highlightRects,
+                            inQuartzRect: questionQuartzRect,
+                            allowSubmitClicks: appState.allowSubmitClicks
+                        )
+
+                    case .textInput:
+                        let textToEnter = (result.inputText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                            ? result.inputText!.trimmingCharacters(in: .whitespacesAndNewlines)
+                            : (result.optionsSummary ?? "")
+                        guard !textToEnter.isEmpty else {
+                            triggerManualReviewPause(
+                                result: result,
+                                reason: "Paused: Empty input answer",
+                                appState: appState,
+                                onScheduleAnswerDismiss: onScheduleAnswerDismiss
+                            )
+                            return
+                        }
+
+                        guard let fieldPoint = resolveInputFieldPoint(
+                            result: result,
+                            pin: appState.inputPinNormalized,
+                            inQuartzRect: questionQuartzRect
+                        ) else {
+                            triggerManualReviewPause(
+                                result: result,
+                                reason: "Paused: Input field not found",
+                                appState: appState,
+                                onScheduleAnswerDismiss: onScheduleAnswerDismiss
+                            )
+                            return
+                        }
+
+                        appState.automationProgressText = "\(progressLabel) · Typing..."
+                        appState.statusMessage = "\(progressLabel): Entering answer"
+                        try await performAutoInput(
+                            text: textToEnter,
+                            fieldPoint: fieldPoint,
+                            isUserPinned: appState.inputPinNormalized != nil,
+                            simulateKeystrokes: appState.simulateKeystrokes,
+                            allowSubmitClicks: appState.allowSubmitClicks
+                        )
+                    }
+                    solvedNormalized = result.ocrNormalizedText ?? preSolveNormalized
                 }
 
-                let solvedNormalized = result.ocrNormalizedText ?? preSolveNormalized
                 stateMachine.recordSolvedQuestion(normalizedText: solvedNormalized)
                 stepsExecutedThisRun += 1
 
@@ -735,7 +827,7 @@ final class AutomationEngine: ObservableObject {
         }
     }
 
-    private func withSyntheticPointerWindow(
+    func withSyntheticPointerWindow(
         _ operation: () async throws -> Void
     ) async throws {
         try checkPauseAndMouseMove()
@@ -909,7 +1001,7 @@ final class AutomationEngine: ObservableObject {
         }
     }
 
-    private func clearFocusedField() async throws {
+    func clearFocusedField() async throws {
         try await AccessibilityHelper.postKeyCombo(virtualKey: 0x00, flags: .maskCommand) // Cmd+A
         try await Task.sleep(for: .milliseconds(30))
         try await AccessibilityHelper.postKeyCombo(virtualKey: 0x33) // Backspace
@@ -932,7 +1024,7 @@ final class AutomationEngine: ObservableObject {
         }
     }
 
-    private func pastePreservingClipboard(_ text: String) async throws {
+    func pastePreservingClipboard(_ text: String) async throws {
         let pasteboard = NSPasteboard.general
         let snapshot = PasteboardSnapshot.capture(from: pasteboard)
         defer { snapshot.restore(to: pasteboard) }
@@ -1041,7 +1133,7 @@ final class AutomationEngine: ObservableObject {
 
     // MARK: - Capture, Page Settle & Dual-Signal Page-Turn Detection
 
-    private func captureLatest(
+    func captureLatest(
         liveFrameBuffer: LiveFrameBuffer?,
         target: ScreenCaptureService.CaptureTarget
     ) async throws -> ScreenCaptureService.CapturedImage {
@@ -1192,7 +1284,7 @@ final class AutomationEngine: ObservableObject {
         throw CancellationError()
     }
 
-    private func recognizePlainText(in image: CGImage) async -> String {
+    func recognizePlainText(in image: CGImage) async -> String {
         let lines = (try? await VisionOCRService.recognizeLines(
             in: image,
             recognitionLevel: .fast,
@@ -1354,7 +1446,7 @@ final class AutomationEngine: ObservableObject {
 
     // MARK: - Guardrails
 
-    private func checkPauseAndMouseMove() throws {
+    func checkPauseAndMouseMove() throws {
         if pauseRequested {
             throw AutomationAbort.userPaused
         }

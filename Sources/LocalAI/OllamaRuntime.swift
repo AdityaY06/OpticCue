@@ -285,7 +285,7 @@ final class OllamaRuntime: ObservableObject {
                 }
                 appState.localModelName = tag
                 if appState.hybridMode == .apiOnly {
-                    appState.hybridMode = .apiFirst
+                    appState.hybridMode = .smartFusion
                 }
                 self.pull = PullProgress(tag: tag, status: "Loading into memory…", fraction: nil)
                 await self.warmUp(tag)

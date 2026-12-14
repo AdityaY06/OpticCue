@@ -370,6 +370,16 @@ struct RunHUDView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.white)
 
+                if appState.assistanceMode == .autoPilot, let task = appState.activeTaskLabel {
+                    Text(task)
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(OC.tint(for: appState.assistanceMode).opacity(0.25), in: Capsule())
+                        .foregroundStyle(OC.tint(for: appState.assistanceMode))
+                        .transition(.scale.combined(with: .opacity))
+                }
+
                 Text("•")
                     .foregroundStyle(.white.opacity(0.45))
 
