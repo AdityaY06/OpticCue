@@ -7,6 +7,14 @@
 
 Native macOS menu-bar vision overlay built with **Swift 6**, **ScreenCaptureKit**, **Apple Vision OCR**, and multi-provider LLM grounding (Gemini, Groq, OpenRouter, Mistral, Anthropic, any OpenAI-compatible endpoint, and on-device Gemma via Ollama).
 
+## What's New in v2.3.0
+
+- **Redesigned app:** a colourful menu-bar popover with mode tiles, a one-tap action button, a live answer card (confidence ring, copy, sources) and session stats.
+- **New Settings:** sidebar sections with an Overview setup checklist, one-click free-provider cards, and quick switches for Free Mode and notes.
+- **New first-run tour:** connect a free Gemini key right inside onboarding, or jump to on-device AI.
+- **Livelier overlay:** answer highlights ripple in, a shimmering "Thinking…" pill, a confidence % on the badge, and a Run HUD with a progress bar and animated question counter.
+- **Notifications:** get a macOS notification when Auto-MCQ / Auto-Input finishes or pauses for you (toggle in Automation).
+
 ## What's New in v2.2.0
 
 - **Free Mode (default):** connect free Gemini / Groq / OpenRouter / Mistral keys once; every model is discovered, ranked by accuracy, speed and vision, and arranged into a free-only failover waterfall.
@@ -23,7 +31,7 @@ brew install --cask AdityaY06/tap/opticcue
 
 ## Manual `.dmg` Install
 
-1. Download `OpticCue-2.2.0.dmg` from [GitHub Releases](https://github.com/AdityaY06/OpticCue-Releases/releases/latest) and drag **OpticCue** into **Applications**.
+1. Download `OpticCue-2.3.0.dmg` from [GitHub Releases](https://github.com/AdityaY06/OpticCue-Releases/releases/latest) and drag **OpticCue** into **Applications**.
 2. Clear the macOS quarantine flag once in Terminal:
 
 ~~~bash

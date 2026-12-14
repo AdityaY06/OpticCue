@@ -3,12 +3,12 @@ import KeyboardShortcuts
 import ServiceManagement
 import SwiftUI
 
-private enum AppBrand {
+enum AppBrand {
     static let name = "OpticCue"
     static let githubURL = URL(string: "https://github.com/AdityaY06/OpticCue")!
 
     static var version: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.2.0"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.3.0"
     }
 }
 
@@ -66,6 +66,8 @@ private struct MenuBarIconLabel: View {
     var body: some View {
         Image(systemName: symbolName)
             .renderingMode(.template)
+            .symbolEffect(.pulse, isActive: appState.isAutomationRunning || appState.isLoading)
+            .contentTransition(.symbolEffect(.replace))
             .accessibilityLabel(accessibilityText)
     }
 }
@@ -818,6 +820,17 @@ final class AppCoordinator: ObservableObject {
             )
 
             await self.liveFrameBuffer.stop()
+
+            // Tell the user when a hands-free run ends on its own or stops to ask for help.
+            if !Task.isCancelled, maxSteps == nil, self.appState.notifyOnAutomationEvents {
+                let modeName = assistanceMode.displayName
+                if self.appState.isAutomationPaused {
+                    AutomationNotifier.post(.needsAttention(reason: self.appState.pausedReason ?? ""), modeName: modeName)
+                } else if !self.appState.isAutomationRunning {
+                    let answered = self.appState.sessionLog.filter { $0.questionNumber != nil }.count
+                    AutomationNotifier.post(.finished(answered: answered), modeName: modeName)
+                }
+            }
         }
     }
 
@@ -959,905 +972,6 @@ final class AppCoordinator: ObservableObject {
     }
 }
 
-private struct PopoverContentHeightKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        let next = nextValue()
-        if next > 0 {
-            value = next
-        }
-    }
-}
-
-private enum PopoverDrawerTab: String, CaseIterable, Identifiable {
-    case controls
-    case sessionLog
-
-    var id: String { rawValue }
-}
-
-private struct MenuBarContentView: View {
-    @ObservedObject var appState: AppState
-    @ObservedObject var licenseManager: LicenseManager
-    @ObservedObject var quotaEngine: QuotaEngine
-    @ObservedObject var coordinator: AppCoordinator
-    @Environment(\.openSettings) private var openSettings
-    @Environment(\.dismiss) private var dismiss
-    @State private var measuredContentHeight: CGFloat = 500
-    @State private var showQuickTips: Bool = false
-    @State private var selectedDrawer: PopoverDrawerTab = .controls
-    @State private var copiedSessionMarkdown = false
-
-    private var isArmedActive: Bool {
-        coordinator.isOverlayVisible && appState.mode == .armed
-    }
-
-    private var boundedPopoverHeight: CGFloat {
-        min(max(measuredContentHeight, 300), 600)
-    }
-
-    var body: some View {
-        ScrollView(.vertical, showsIndicators: true) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 6) {
-                    Label(AppBrand.name, systemImage: "viewfinder")
-                        .font(.headline)
-                    Spacer()
-                    PlanBadgeView(licenseManager: licenseManager)
-                    Text(appState.isAutomationPaused ? "Paused" : (isArmedActive ? "Armed" : "Setup"))
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(
-                            (appState.isAutomationPaused ? Color.orange : (isArmedActive ? Color.green : Color.cyan)).opacity(0.18),
-                            in: Capsule()
-                        )
-                        .foregroundStyle(appState.isAutomationPaused ? .orange : (isArmedActive ? .green : .cyan))
-                }
-
-                Picker("View", selection: $selectedDrawer) {
-                    Text("Controls").tag(PopoverDrawerTab.controls)
-                    Text("Session Log (\(appState.sessionLog.count))").tag(PopoverDrawerTab.sessionLog)
-                }
-                .pickerStyle(.segmented)
-                .controlSize(.small)
-
-                if selectedDrawer == .sessionLog {
-                    SessionLogDrawerView(
-                        appState: appState,
-                        copiedFeedback: $copiedSessionMarkdown
-                    )
-                } else {
-                    controlsBody
-                }
-
-                Divider()
-
-                HStack(spacing: 8) {
-                    MenuActionButton(title: "Quick Tour", systemImage: "sparkles.rectangle.stack") {
-                        dismiss()
-                        coordinator.showOnboardingTour()
-                    }
-                    .controlSize(.small)
-
-                    MenuActionButton(title: "Settings...", systemImage: "gearshape", shortcutHint: "⌘,") {
-                        dismiss()
-                        NSApp.activate()
-                        openSettings()
-                    }
-                    .keyboardShortcut(",", modifiers: .command)
-                    .controlSize(.small)
-                }
-
-                MenuActionButton(title: "Quit \(AppBrand.name)", systemImage: "power", shortcutHint: "⌘Q") {
-                    NSApplication.shared.terminate(nil)
-                }
-                .keyboardShortcut("q", modifiers: .command)
-
-                Divider()
-
-                CreditFooterView(appVersion: AppBrand.version)
-            }
-            .padding(12)
-            .frame(width: 356, alignment: .leading)
-            .fixedSize(horizontal: false, vertical: true)
-            .background {
-                GeometryReader { proxy in
-                    Color.clear.preference(
-                        key: PopoverContentHeightKey.self,
-                        value: proxy.size.height
-                    )
-                }
-            }
-        }
-        .frame(width: 356, height: boundedPopoverHeight)
-        .onPreferenceChange(PopoverContentHeightKey.self) { newHeight in
-            let rounded = newHeight.rounded(.up)
-            guard rounded > 0, abs(measuredContentHeight - rounded) > 0.5 else { return }
-            measuredContentHeight = rounded
-        }
-        .onAppear {
-            appState.refreshScreenRecordingPermission()
-            appState.refreshAccessibilityPermission()
-            licenseManager.refreshDailyCaptureCounter()
-            quotaEngine.refreshExpiredResets()
-            coordinator.enforceTierEntitlements()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            appState.refreshScreenRecordingPermission()
-            appState.refreshAccessibilityPermission()
-            licenseManager.refreshDailyCaptureCounter()
-            quotaEngine.refreshExpiredResets()
-            coordinator.syncQuotaEngine()
-        }
-    }
-
-    @ViewBuilder
-    private var controlsBody: some View {
-        PermissionHealthBar(
-            hasScreenRecording: appState.hasScreenRecordingPermission,
-            hasAccessibility: appState.hasAccessibilityPermission,
-            onOpenScreenRecording: { coordinator.openScreenRecordingSettings() },
-            onOpenAccessibility: { coordinator.openAccessibilitySettings() }
-        )
-
-        VStack(alignment: .leading, spacing: 4) {
-            Picker("Mode", selection: Binding(
-                get: { appState.assistanceMode },
-                set: { coordinator.selectAssistanceMode($0) }
-            )) {
-                ForEach(AppState.AssistanceMode.allCases) { mode in
-                    if mode.isAutoMode && !licenseManager.canUseAutoModes {
-                        Text("\(mode.displayName) (Pro)").tag(mode)
-                    } else {
-                        Text(mode.displayName).tag(mode)
-                    }
-                }
-            }
-            .pickerStyle(.menu)
-            .controlSize(.small)
-        }
-
-        VStack(spacing: 4) {
-            MenuActionButton(title: "Setup Frame", systemImage: "rectangle.dashed") {
-                coordinator.showOverlay(mode: .setup)
-                dismiss()
-            }
-
-            MenuActionButton(
-                title: isArmedActive ? "Stop Armed Mode" : "Start Armed Mode",
-                systemImage: isArmedActive ? "stop.circle" : "play.circle"
-            ) {
-                let hadPermission = appState.refreshScreenRecordingPermission()
-                coordinator.toggleArmedMode()
-                if isArmedActive || hadPermission {
-                    dismiss()
-                }
-            }
-
-            if appState.isAutomationRunning || appState.isAutomationPaused {
-                HStack(spacing: 6) {
-                    MenuActionButton(
-                        title: appState.isAutomationPaused ? "Resume" : "Pause",
-                        systemImage: appState.isAutomationPaused ? "play.fill" : "pause.fill",
-                        shortcutHint: "⌘⇧P"
-                    ) {
-                        coordinator.togglePauseResumeAutomation()
-                        if appState.isAutomationPaused {
-                            dismiss()
-                        }
-                    }
-
-                    if appState.isAutomationPaused {
-                        MenuActionButton(title: "Step 1", systemImage: "forward.frame.fill") {
-                            coordinator.stepOnceAutomation()
-                            dismiss()
-                        }
-                    }
-                }
-
-                MenuActionButton(
-                    title: "Stop Automation",
-                    systemImage: "hand.raised.slash.fill",
-                    shortcutHint: "Esc / ⌘⇧K"
-                ) {
-                    coordinator.stopAutomation(reason: "Automation stopped from menu")
-                }
-            } else {
-                if appState.assistanceMode.isAutoMode && licenseManager.canUseAutoModes {
-                    HStack(spacing: 6) {
-                        MenuActionButton(
-                            title: appState.isCapturing ? "Capturing..." : "Run Auto",
-                            systemImage: "bolt.fill"
-                        ) {
-                            coordinator.captureQuestion()
-                            dismiss()
-                        }
-                        .disabled(appState.isCapturing || !isArmedActive)
-
-                        MenuActionButton(title: "Step 1", systemImage: "forward.frame.fill") {
-                            coordinator.stepOnceAutomation()
-                            dismiss()
-                        }
-                        .disabled(appState.isCapturing || !appState.hasScreenRecordingPermission || !appState.hasAccessibilityPermission)
-                    }
-                } else {
-                    MenuActionButton(
-                        title: appState.isCapturing ? "Capturing..." : "Capture Question",
-                        systemImage: "camera.viewfinder"
-                    ) {
-                        coordinator.captureQuestion()
-                        dismiss()
-                    }
-                    .disabled(appState.isCapturing || !isArmedActive || !licenseManager.canCaptureToday)
-                }
-            }
-
-            MenuActionButton(title: "Clear Highlight", systemImage: "xmark.circle") {
-                coordinator.clearHighlight()
-            }
-        }
-
-        if licenseManager.tier == .free && !licenseManager.canCaptureToday {
-            HStack {
-                Text("Daily free limit reached (5/5).")
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-                Spacer()
-                Button("Upgrade") {
-                    licenseManager.openUpgradeCheckout()
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.mini)
-            }
-        }
-
-        RAGStatusPill(knowledgeBase: KnowledgeBase.shared)
-
-        if appState.answerBadgeText != nil || appState.lastReasoning != nil {
-            LastAnswerCardView(
-                badgeText: appState.answerBadgeText,
-                answerSummary: appState.lastAnswerSummary,
-                reasoning: appState.lastReasoning,
-                confidence: appState.lastConfidence,
-                latencyMs: appState.lastLatencyMs,
-                citations: appState.lastCitations
-            )
-        }
-
-        QuickTipsCardView(isExpanded: $showQuickTips)
-
-        Divider()
-
-        APIFuelCardView(
-            quotaEngine: quotaEngine,
-            coordinator: coordinator
-        )
-
-        Divider()
-
-        Text(appState.statusMessage)
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .lineLimit(2)
-            .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-private struct SessionLogDrawerView: View {
-    @ObservedObject var appState: AppState
-    @Binding var copiedFeedback: Bool
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Button {
-                    let markdown = appState.sessionLogAsMarkdown()
-                    let pb = NSPasteboard.general
-                    pb.clearContents()
-                    pb.setString(markdown, forType: .string)
-                    copiedFeedback = true
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .seconds(1.8))
-                        copiedFeedback = false
-                    }
-                } label: {
-                    Label(
-                        copiedFeedback ? "Copied Markdown!" : "Copy as Markdown",
-                        systemImage: copiedFeedback ? "checkmark" : "doc.on.doc"
-                    )
-                    .font(.caption.weight(.medium))
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(appState.sessionLog.isEmpty)
-
-                Spacer()
-
-                Button("Clear Session", role: .destructive) {
-                    appState.clearSessionLog()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(appState.sessionLog.isEmpty)
-            }
-
-            if appState.sessionLog.isEmpty {
-                VStack(spacing: 6) {
-                    Image(systemName: "tray")
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
-                    Text("No solved questions in memory yet.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text("Solved items stay strictly in RAM for this session.")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 24)
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 6) {
-                        ForEach(appState.sessionLog) { entry in
-                            SessionLogRowCard(entry: entry)
-                        }
-                    }
-                }
-                .frame(maxHeight: 280)
-            }
-        }
-    }
-}
-
-private struct SessionLogRowCard: View {
-    let entry: AppState.SessionLogEntry
-
-    private var isLowConf: Bool {
-        entry.confidence < LLMRouter.lowConfidenceThreshold
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                if let qNum = entry.questionNumber {
-                    Text("Q\(qNum)")
-                        .font(.caption2.monospacedDigit().weight(.bold))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Color.accentColor.opacity(0.15), in: Capsule())
-                        .foregroundStyle(Color.accentColor)
-                }
-
-                Text(entry.pickedAnswers)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(isLowConf ? .orange : .green)
-                    .lineLimit(1)
-
-                Spacer()
-
-                let pct = Int((entry.confidence * 100).rounded())
-                Text("\(pct)%")
-                    .font(.caption2.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(isLowConf ? .orange : .secondary)
-
-                Text("\(entry.latencyMs)ms")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.tertiary)
-            }
-
-            Text(entry.questionSnippet)
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(.primary)
-                .lineLimit(2)
-
-            Text(entry.reasoning)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .lineLimit(2)
-                .help(entry.reasoning)
-
-            if !entry.citations.isEmpty {
-                CitationsLine(citations: entry.citations)
-            }
-
-            Text("\(entry.providerName) · \(AppState.friendlyModelDisplayName(entry.modelName))")
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
-        }
-        .padding(7)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
-        .overlay(
-            RoundedRectangle(cornerRadius: 7)
-                .stroke((isLowConf ? Color.orange : Color.secondary).opacity(0.22), lineWidth: 1)
-        )
-    }
-}
-
-private struct PermissionHealthBar: View {
-    let hasScreenRecording: Bool
-    let hasAccessibility: Bool
-    let onOpenScreenRecording: () -> Void
-    let onOpenAccessibility: () -> Void
-
-    var body: some View {
-        HStack(spacing: 6) {
-            PermissionStatusPill(
-                title: "Screen Recording",
-                granted: hasScreenRecording,
-                onOpenSettings: onOpenScreenRecording
-            )
-            PermissionStatusPill(
-                title: "Accessibility",
-                granted: hasAccessibility,
-                onOpenSettings: onOpenAccessibility
-            )
-        }
-    }
-}
-
-private struct PermissionStatusPill: View {
-    let title: String
-    let granted: Bool
-    let onOpenSettings: () -> Void
-
-    var body: some View {
-        HStack(spacing: 4) {
-            Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                .font(.caption2)
-                .foregroundStyle(granted ? .green : .orange)
-
-            Text(title)
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(granted ? Color.primary : Color.orange)
-                .lineLimit(1)
-
-            if !granted {
-                Button("Open") {
-                    onOpenSettings()
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.orange)
-                .controlSize(.mini)
-            }
-        }
-        .padding(.horizontal, 7)
-        .padding(.vertical, 4)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background((granted ? Color.green : Color.orange).opacity(0.11), in: RoundedRectangle(cornerRadius: 7))
-        .overlay(
-            RoundedRectangle(cornerRadius: 7)
-                .stroke((granted ? Color.green : Color.orange).opacity(0.32), lineWidth: 1)
-        )
-    }
-}
-
-private struct LastAnswerCardView: View {
-    let badgeText: String?
-    let answerSummary: String?
-    let reasoning: String?
-    let confidence: Double
-    let latencyMs: Int?
-    var citations: [String] = []
-
-    private var tint: Color {
-        confidence < LLMRouter.lowConfidenceThreshold ? .orange : .green
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                Label("Last Answer", systemImage: confidence < LLMRouter.lowConfidenceThreshold ? "exclamationmark.triangle.fill" : "lightbulb.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(tint)
-
-                Spacer()
-
-                if let latencyMs {
-                    Text("\(latencyMs)ms")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-
-                if let badgeText, !badgeText.isEmpty {
-                    Text(badgeText)
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(tint.opacity(0.15), in: Capsule())
-                        .foregroundStyle(tint)
-                } else if let answerSummary, !answerSummary.isEmpty {
-                    Text(answerSummary)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(tint)
-                        .lineLimit(1)
-                }
-            }
-
-            if let reasoning, !reasoning.isEmpty {
-                Text(reasoning)
-                    .font(.caption2)
-                    .foregroundStyle(confidence < LLMRouter.lowConfidenceThreshold ? tint : .secondary)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .help(reasoning)
-            }
-
-            if !citations.isEmpty {
-                CitationsLine(citations: citations)
-            }
-        }
-        .padding(8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(tint.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(tint.opacity(0.28), lineWidth: 1)
-        )
-    }
-}
-
-/// Compact "RAG: 4 docs active" pill with a quick on/off switch; hidden until the Knowledge Base has documents.
-private struct RAGStatusPill: View {
-    @ObservedObject var knowledgeBase: KnowledgeBase
-
-    var body: some View {
-        if !knowledgeBase.documents.isEmpty {
-            let active = knowledgeBase.activeDocumentCount
-            HStack(spacing: 6) {
-                Image(systemName: "book.closed.fill")
-                    .foregroundStyle(knowledgeBase.isEnabled ? .purple : .secondary)
-                Text(knowledgeBase.isEnabled
-                     ? "RAG: \(active) doc\(active == 1 ? "" : "s") active"
-                     : "RAG: off")
-                    .font(.caption.weight(.medium))
-                Spacer()
-                Toggle("", isOn: $knowledgeBase.isEnabled)
-                    .toggleStyle(.switch)
-                    .controlSize(.mini)
-                    .labelsHidden()
-                    .help("Ground answers in your Knowledge Base notes")
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(Color.purple.opacity(knowledgeBase.isEnabled ? 0.08 : 0.03), in: Capsule())
-        }
-    }
-}
-
-/// "From your notes: notes.pdf › p.12, Week4.md › Merge Sort" — shown under answers grounded by the Knowledge Base.
-private struct CitationsLine: View {
-    let citations: [String]
-
-    var body: some View {
-        Label {
-            Text(citations.joined(separator: " · "))
-                .lineLimit(2)
-                .help(citations.joined(separator: "\n"))
-        } icon: {
-            Image(systemName: "book.closed.fill")
-        }
-        .font(.caption2)
-        .foregroundStyle(.purple)
-    }
-}
-
-private struct QuickTipsCardView: View {
-    @Binding var isExpanded: Bool
-
-    var body: some View {
-        DisclosureGroup(isExpanded: $isExpanded) {
-            VStack(alignment: .leading, spacing: 6) {
-                QuickTipRow(
-                    number: "1",
-                    title: "QuestionFrame",
-                    detail: "Drag the green frame around the question, code, and choices (include 'QUESTION X OF Y' at top)."
-                )
-                QuickTipRow(
-                    number: "2",
-                    title: "NavFrame (Auto modes)",
-                    detail: "Span the full numbered bar (1..15) OR shrink tightly (≤110pt) over just the '>' button. Target dots preview live."
-                )
-                QuickTipRow(
-                    number: "3",
-                    title: "Start, Pause & Guard",
-                    detail: "Click Start or Step 1. OpticCue blocks Finish/Submit clicks automatically unless opted in. Press ⌘⇧P to pause or Esc to stop."
-                )
-            }
-            .padding(.top, 6)
-        } label: {
-            Label("Quick Tips", systemImage: "questionmark.circle")
-                .font(.caption.weight(.semibold))
-        }
-        .padding(8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(Color.secondary.opacity(0.18), lineWidth: 1)
-        )
-    }
-}
-
-private struct QuickTipRow: View {
-    let number: String
-    let title: String
-    let detail: String
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 6) {
-            Text(number)
-                .font(.caption2.weight(.bold))
-                .frame(width: 16, height: 16)
-                .background(Color.accentColor.opacity(0.18), in: Circle())
-                .foregroundStyle(Color.accentColor)
-
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title)
-                    .font(.caption2.weight(.semibold))
-                Text(detail)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-}
-
-private struct APIFuelCardView: View {
-    @ObservedObject var quotaEngine: QuotaEngine
-    @ObservedObject var coordinator: AppCoordinator
-
-    var body: some View {
-        TimelineView(.periodic(from: .now, by: 15)) { context in
-            let now = context.date
-            let slots = coordinator.activeQuotaSlots(includeAPIKeys: false)
-            let summary = quotaEngine.fuelSummary(for: slots, now: now)
-            let hasOpenRouter = slots.contains { $0.provider == .openRouter && $0.isEnabled }
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    Label("Today's API Fuel", systemImage: "fuelpump.fill")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.primary)
-
-                    Spacer()
-
-                    if summary.rows.contains(where: { $0.isCoolingDown || $0.isExhausted }) {
-                        Button {
-                            quotaEngine.resetAllCooldowns()
-                            DiagnosticLog.shared.record("Cooldowns reset manually")
-                        } label: {
-                            Label("Reset Cooldowns", systemImage: "arrow.counterclockwise.circle")
-                                .font(.caption2)
-                        }
-                        .buttonStyle(.borderless)
-                        .help("Clear local cooldowns and daily locks so every slot is retried on the next request")
-                    }
-
-                    if hasOpenRouter {
-                        Button {
-                            Task {
-                                await coordinator.refreshOpenRouterQuotas()
-                            }
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.caption2)
-                        }
-                        .buttonStyle(.borderless)
-                        .help("Refresh OpenRouter key balance")
-                    }
-
-                    Text(summary.badgeText)
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.accentColor.opacity(0.14), in: Capsule())
-                        .foregroundStyle(Color.accentColor)
-                }
-
-                if summary.rows.isEmpty {
-                    Text("No active API slots configured")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                } else {
-                    VStack(alignment: .leading, spacing: 5) {
-                        ForEach(summary.rows) { row in
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 4) {
-                                    Text(row.detailText)
-                                        .font(.caption2)
-                                        .foregroundStyle(row.isExhausted ? .red : .secondary)
-                                        .lineLimit(1)
-                                        .truncationMode(.tail)
-
-                                    Spacer(minLength: 4)
-
-                                    if row.isExhausted {
-                                        Text("0 left")
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(.red)
-                                    } else if row.isCoolingDown {
-                                        Text("Cooling \(row.cooldownSecondsRemaining)s")
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(.orange)
-                                    }
-                                }
-
-                                if let fraction = row.progressFraction {
-                                    FuelProgressBar(
-                                        fraction: fraction,
-                                        isCoolingDown: row.isCoolingDown,
-                                        isExhausted: row.isExhausted
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if let failover = quotaEngine.liveFailoverStatus, !failover.isEmpty {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.triangle.branch")
-                            .font(.caption2)
-                            .foregroundStyle(.orange)
-                        Text(failover)
-                            .font(.caption2)
-                            .foregroundStyle(.orange)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
-                }
-            }
-            .padding(8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(Color.secondary.opacity(0.18), lineWidth: 1)
-            )
-        }
-    }
-}
-
-private struct FuelProgressFillShape: Shape {
-    let fraction: Double
-
-    func path(in rect: CGRect) -> Path {
-        let clamped = min(max(fraction, 0), 1)
-        guard clamped > 0, rect.width > 0, rect.height > 0 else {
-            return Path()
-        }
-        let fillRect = CGRect(
-            x: rect.minX,
-            y: rect.minY,
-            width: rect.width * clamped,
-            height: rect.height
-        )
-        return Path(roundedRect: fillRect, cornerSize: CGSize(width: rect.height / 2, height: rect.height / 2))
-    }
-}
-
-private struct FuelProgressBar: View {
-    let fraction: Double
-    let isCoolingDown: Bool
-    let isExhausted: Bool
-
-    private var barColor: Color {
-        if isExhausted || fraction <= 0 {
-            return .red
-        }
-        if isCoolingDown || fraction <= 0.25 {
-            return .orange
-        }
-        return Color(red: 0.08, green: 0.80, blue: 0.45)
-    }
-
-    var body: some View {
-        Capsule()
-            .fill(Color.secondary.opacity(0.18))
-            .overlay {
-                FuelProgressFillShape(fraction: fraction)
-                    .fill(barColor)
-            }
-            .clipShape(Capsule())
-            .frame(height: 4)
-    }
-}
-
-private struct PlanBadgeView: View {
-    @ObservedObject var licenseManager: LicenseManager
-
-    private var badgeColor: Color {
-        switch licenseManager.tier {
-        case .free:
-            return .secondary
-        case .pro:
-            return .green
-        case .master:
-            return .purple
-        }
-    }
-
-    var body: some View {
-        Text(licenseManager.planBadgeText)
-            .font(.caption2.weight(.semibold))
-            .lineLimit(1)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
-            .background(badgeColor.opacity(0.16), in: Capsule())
-            .foregroundStyle(badgeColor)
-    }
-}
-
-private struct MenuActionButton: View {
-    let title: String
-    let systemImage: String
-    var shortcutHint: String? = nil
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            HStack {
-                Label(title, systemImage: systemImage)
-                Spacer()
-                if let shortcutHint {
-                    Text(shortcutHint)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.bordered)
-        .controlSize(.regular)
-    }
-}
-
-private struct CreditFooterView: View {
-    let appVersion: String
-
-    var body: some View {
-        HStack(spacing: 6) {
-            Text("Built by SinOfGreed")
-                .foregroundStyle(.secondary)
-            Text("·")
-                .foregroundStyle(.tertiary)
-            Link("GitHub", destination: AppBrand.githubURL)
-            Spacer()
-            Text("v\(appVersion)")
-                .foregroundStyle(.secondary)
-        }
-        .font(.caption)
-    }
-}
-
-private struct HelpTipButton: View {
-    let text: String
-    @State private var isPresented = false
-
-    var body: some View {
-        Button {
-            isPresented.toggle()
-        } label: {
-            Image(systemName: "questionmark.circle")
-                .foregroundStyle(.secondary)
-        }
-        .buttonStyle(.plain)
-        .popover(isPresented: $isPresented, arrowEdge: .trailing) {
-            Text(text)
-                .font(.caption)
-                .foregroundStyle(.primary)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(width: 260, alignment: .leading)
-                .padding(10)
-        }
-        .help(text)
-    }
-}
-
 // MARK: - First-Run Interactive Onboarding Sheet
 
 @MainActor
@@ -1866,12 +980,15 @@ private final class OnboardingWindowController {
 
     init(appState: AppState, coordinator: AppCoordinator) {
         let panel = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 540, height: 560),
-            styleMask: [.titled, .closable],
+            contentRect: NSRect(x: 0, y: 0, width: 620, height: 540),
+            styleMask: [.titled, .closable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
-        panel.title = "Welcome to OpticCue v\(AppBrand.version)"
+        panel.title = "Welcome to OpticCue"
+        panel.titlebarAppearsTransparent = true
+        panel.titleVisibility = .hidden
+        panel.isMovableByWindowBackground = true
         panel.isReleasedWhenClosed = false
         panel.level = .floating
         panel.center()
@@ -1900,210 +1017,7 @@ private final class OnboardingWindowController {
     }
 }
 
-private struct OnboardingView: View {
-    @ObservedObject var appState: AppState
-    @ObservedObject var coordinator: AppCoordinator
-    var onFinish: () -> Void
-    var onOpenFrames: () -> Void
-
-    @State private var isTesting = false
-    @State private var testResult: LLMRouter.ConnectionTestResult?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 10) {
-                Image(systemName: "viewfinder")
-                    .font(.title)
-                    .foregroundStyle(.green)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("OpticCue Quick Tour")
-                        .font(.title3.weight(.semibold))
-                    Text("3 quick steps to launch hands-free vision quiz solving.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-            }
-
-            // Card 1: Permissions
-            OnboardingCard(step: "1", title: "Grant macOS Permissions", systemImage: "checkmark.shield") {
-                HStack(spacing: 8) {
-                    PermissionStatusPill(
-                        title: "Screen Recording",
-                        granted: appState.hasScreenRecordingPermission,
-                        onOpenSettings: { coordinator.openScreenRecordingSettings() }
-                    )
-                    PermissionStatusPill(
-                        title: "Accessibility",
-                        granted: appState.hasAccessibilityPermission,
-                        onOpenSettings: { coordinator.openAccessibilitySettings() }
-                    )
-                }
-            }
-
-            // Card 2: API Key & Live Connection Check
-            OnboardingCard(step: "2", title: "Connect Your AI Model", systemImage: "sparkles") {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 8) {
-                        SecureField("Paste Gemini / OpenAI / Groq API Key", text: $appState.apiKeyInput)
-                            .textFieldStyle(.roundedBorder)
-                        Button("Save") {
-                            appState.saveAPIKey()
-                            coordinator.syncQuotaEngine()
-                        }
-                        .buttonStyle(.bordered)
-                    }
-
-                    HStack(spacing: 8) {
-                        Button {
-                            runTest()
-                        } label: {
-                            Label(isTesting ? "Testing..." : "Test Connection", systemImage: "bolt.horizontal.circle")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(isTesting)
-
-                        if isTesting {
-                            ProgressView().controlSize(.small)
-                        } else if let testResult {
-                            Text(testResult.message)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(testResult.isSuccess ? .green : .red)
-                        } else {
-                            Text("Default: \(appState.modelName)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-            }
-
-            // Card 3: Frame Placement Visual Diagram
-            OnboardingCard(step: "3", title: "Position QuestionFrame & NavFrame", systemImage: "rectangle.dashed") {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Numbered Bar (1..15)")
-                                .font(.caption2.weight(.semibold))
-                            HStack(spacing: 3) {
-                                ForEach(1...6, id: \.self) { n in
-                                    Text("\(n)")
-                                        .font(.system(size: 8, weight: .bold))
-                                        .frame(width: 15, height: 15)
-                                        .background(Color.blue.opacity(0.25), in: Circle())
-                                }
-                                Text("… 15")
-                                    .font(.system(size: 8, weight: .semibold))
-                            }
-                            .padding(5)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 4)
-                                    .stroke(style: StrokeStyle(lineWidth: 1.5, dash: [3, 2]))
-                                    .foregroundStyle(.blue)
-                            )
-                            Text("Live dots confirm each circle")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Compact '>' Button")
-                                .font(.caption2.weight(.semibold))
-                            Text(">")
-                                .font(.caption.weight(.bold))
-                                .frame(width: 34, height: 22)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 4)
-                                        .stroke(style: StrokeStyle(lineWidth: 1.5, dash: [3, 2]))
-                                        .foregroundStyle(.blue)
-                                )
-                            Text("Shrink ≤110pt over '>' only")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    Text("Keep Finish/Submit buttons outside NavFrame — OpticCue also guards against clicking them automatically.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            HStack {
-                Button("Skip for Now") {
-                    onFinish()
-                }
-                .buttonStyle(.bordered)
-
-                Spacer()
-
-                Button("Open Setup Frames") {
-                    onOpenFrames()
-                }
-                .buttonStyle(.borderedProminent)
-            }
-        }
-        .padding(18)
-        .frame(width: 540)
-        .onAppear {
-            appState.refreshScreenRecordingPermission()
-            appState.refreshAccessibilityPermission()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            appState.refreshScreenRecordingPermission()
-            appState.refreshAccessibilityPermission()
-        }
-    }
-
-    private func runTest() {
-        isTesting = true
-        testResult = nil
-        let provider = appState.provider
-        let baseURL = appState.baseURL
-        let model = appState.modelName
-        let key = appState.currentAPIKey() ?? ""
-        Task { @MainActor in
-            testResult = await LLMRouter.testConnection(
-                provider: provider,
-                baseURL: baseURL,
-                modelName: model,
-                apiKey: key
-            )
-            isTesting = false
-        }
-    }
-}
-
-private struct OnboardingCard<Content: View>: View {
-    let step: String
-    let title: String
-    let systemImage: String
-    @ViewBuilder let content: () -> Content
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Text(step)
-                    .font(.caption2.weight(.bold))
-                    .frame(width: 18, height: 18)
-                    .background(Color.accentColor.opacity(0.2), in: Circle())
-                    .foregroundStyle(Color.accentColor)
-                Label(title, systemImage: systemImage)
-                    .font(.subheadline.weight(.semibold))
-            }
-            content()
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(Color.secondary.opacity(0.2), lineWidth: 1)
-        )
-    }
-}
-
-// MARK: - 6-Tab Settings Window
+// MARK: - Settings Window (sidebar)
 
 private struct SettingsView: View {
     @ObservedObject var appState: AppState
@@ -2128,54 +1042,60 @@ private struct SettingsView: View {
     @State private var newPoolAPIKey = ""
 
     var body: some View {
-        VStack(spacing: 0) {
-            TabView {
-                aiModelTab
-                    .tabItem {
-                        Label("AI & Model", systemImage: "sparkles")
-                    }
-
-                automationTab
-                    .tabItem {
-                        Label("Automation", systemImage: "bolt.circle")
-                    }
-
-                apiPoolTab
-                    .tabItem {
-                        Label("Connections", systemImage: "point.3.connected.trianglepath.dotted")
-                    }
-
-                LocalAISettingsView(appState: appState, runtime: OllamaRuntime.shared)
-                    .tabItem {
-                        Label("Local AI", systemImage: "desktopcomputer")
-                    }
-
-                licenseHotkeysTab
-                    .tabItem {
-                        Label("License & Hotkeys", systemImage: "checkmark.seal")
-                    }
-
-                KnowledgeBaseSettingsView(knowledgeBase: KnowledgeBase.shared) {
-                    KnowledgeBase.embeddingKey(from: coordinator.activeQuotaSlots(includeAPIKeys: true))
-                }
-                .tabItem {
-                    Label("Knowledge Base", systemImage: "books.vertical")
-                }
-            }
-            .padding(.top, 8)
+        HStack(spacing: 0) {
+            SettingsSidebar(selection: $appState.settingsPane, licenseManager: licenseManager)
 
             Divider()
 
-            CreditFooterView(appVersion: AppBrand.version)
-                .padding(.horizontal, 20)
-                .padding(.vertical, 10)
+            VStack(alignment: .leading, spacing: 0) {
+                PaneHeader(pane: appState.settingsPane)
+                    .id("header-\(appState.settingsPane.rawValue)")
+                    .transition(.opacity)
+
+                paneContent
+                    .scrollContentBackground(.hidden)
+                    .id(appState.settingsPane)
+                    .transition(.asymmetric(
+                        insertion: .opacity.combined(with: .offset(y: 10)),
+                        removal: .opacity
+                    ))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+
+                Divider()
+                CreditFooterView(appVersion: AppBrand.version)
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 9)
+            }
+            .animation(OC.spring, value: appState.settingsPane)
         }
-        .frame(width: 680, height: 620)
+        .frame(width: 900, height: 660)
         .onAppear {
             refreshSystemStatuses()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refreshSystemStatuses()
+        }
+    }
+
+    @ViewBuilder
+    private var paneContent: some View {
+        switch appState.settingsPane {
+        case .overview:
+            OverviewPane(appState: appState, coordinator: coordinator, knowledgeBase: KnowledgeBase.shared, runtime: OllamaRuntime.shared)
+        case .connections:
+            apiPoolTab
+        case .localAI:
+            LocalAISettingsView(appState: appState, runtime: OllamaRuntime.shared)
+        case .knowledgeBase:
+            KnowledgeBaseSettingsView(knowledgeBase: KnowledgeBase.shared) {
+                KnowledgeBase.embeddingKey(from: coordinator.activeQuotaSlots(includeAPIKeys: true))
+            }
+        case .automation:
+            automationTab
+        case .model:
+            aiModelTab
+        case .license:
+            licenseHotkeysTab
         }
     }
 
@@ -2407,6 +1327,14 @@ private struct SettingsView: View {
                     }
                     HelpTipButton(
                         text: "In Setup Mode with Auto-Input selected, drag the purple crosshair inside QuestionFrame onto the answer box. Auto-Input then always clicks there; otherwise it finds the field via Accessibility."
+                    )
+                }
+
+                HStack {
+                    Toggle("Notify me when a run finishes or pauses", isOn: $appState.notifyOnAutomationEvents)
+                    Spacer()
+                    HelpTipButton(
+                        text: "Shows a macOS notification when Auto-MCQ / Auto-Input finishes the quiz or pauses to ask for help, so you don't have to watch the screen."
                     )
                 }
 

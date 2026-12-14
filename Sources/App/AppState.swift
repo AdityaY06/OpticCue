@@ -348,6 +348,8 @@ final class AppState: ObservableObject {
         static let modelsPerConnection = "opticcue.modelsPerConnection"
         static let requireVisionModels = "opticcue.requireVisionModels"
         static let freeModelsOnly = "opticcue.freeModelsOnly"
+        static let settingsPane = "opticcue.settingsPane"
+        static let notifyOnAutomationEvents = "opticcue.notifyOnAutomationEvents"
         static let localModelName = "opticcue.localModelName"
         static let hybridMode = "opticcue.hybridMode"
         static let inputPinY = "opticcue.inputPinY"
@@ -509,6 +511,13 @@ final class AppState: ObservableObject {
     /// Free Mode (default on): the auto-arranged waterfall only uses $0 models — free-tier keys,
     /// OpenRouter ":free" models and the on-device model — so a subscription is the only cost.
     @AppStorage(DefaultsKey.freeModelsOnly) var freeModelsOnly: Bool = true {
+        willSet { objectWillChange.send() }
+    }
+    @AppStorage(DefaultsKey.notifyOnAutomationEvents) var notifyOnAutomationEvents: Bool = true {
+        willSet { objectWillChange.send() }
+    }
+    /// Which Settings section is showing; the popover sets it to deep-link (e.g. "Connect a provider").
+    @AppStorage(DefaultsKey.settingsPane) var settingsPane: SettingsPane = .overview {
         willSet { objectWillChange.send() }
     }
     /// Ollama tag of the on-device model (empty = none).

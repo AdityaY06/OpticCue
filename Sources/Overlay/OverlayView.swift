@@ -97,6 +97,9 @@ struct OverlayView: View {
 
             statusPill
                 .padding(10)
+                .animation(OC.spring, value: appState.answerBadgeText)
+                .animation(OC.spring, value: appState.isLoading)
+                .animation(OC.spring, value: appState.errorBadgeText)
         }
         .frame(width: size.width, height: size.height)
         .allowsHitTesting(false)
@@ -141,12 +144,18 @@ struct OverlayView: View {
                         .shadow(color: .black.opacity(0.35), radius: 4, y: 1)
                 }
 
-                Text(badge)
+                HStack(spacing: 5) {
+                    Image(systemName: isLowConfidence ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                    Text(badge)
+                    Text("\(Int((appState.lastConfidence * 100).rounded()))%")
+                        .font(.system(.caption2, design: .rounded).weight(.semibold))
+                        .opacity(0.75)
+                }
                     .font(.system(.caption, design: .rounded).weight(.bold))
                     .lineLimit(1)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
-                    .background(Color.black.opacity(0.78), in: Capsule())
+                    .background(Color.black.opacity(0.82), in: Capsule())
                     .overlay(
                         Capsule()
                             .stroke(tint.opacity(0.65), lineWidth: 1)
@@ -154,7 +163,7 @@ struct OverlayView: View {
                     .foregroundStyle(tint)
                     .shadow(color: .black.opacity(0.4), radius: 4, x: 0, y: 1)
             }
-            .transition(.scale(scale: 0.94).combined(with: .opacity))
+            .transition(.scale(scale: 0.8, anchor: .topTrailing).combined(with: .opacity))
         }
     }
 
@@ -351,9 +360,11 @@ struct RunHUDView: View {
     var body: some View {
         VStack(alignment: .center, spacing: 4) {
             HStack(spacing: 7) {
-                Circle()
-                    .fill(statusDotColor)
-                    .frame(width: 8, height: 8)
+                PulseDot(color: statusDotColor, isActive: appState.isAutomationRunning && !appState.isAutomationPaused)
+
+                Image(systemName: OC.icon(for: appState.assistanceMode))
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(OC.tint(for: appState.assistanceMode))
 
                 Text(appState.assistanceMode.displayName)
                     .font(.caption.weight(.semibold))
@@ -365,6 +376,8 @@ struct RunHUDView: View {
                 Text(progressSegment)
                     .font(.caption.monospacedDigit().weight(.semibold))
                     .foregroundStyle(statusDotColor)
+                    .contentTransition(.numericText(value: Double(appState.activeQuestionNumber)))
+                    .animation(.spring(response: 0.3, dampingFraction: 0.8), value: appState.activeQuestionNumber)
 
                 Text("•")
                     .foregroundStyle(.white.opacity(0.45))
@@ -428,13 +441,26 @@ struct RunHUDView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .background(Color.black.opacity(0.84), in: Capsule())
+            .overlay(alignment: .bottom) {
+                if let total = appState.activeTotalQuestions, total > 0 {
+                    GeometryReader { proxy in
+                        Capsule()
+                            .fill(OC.gradient(OC.tint(for: appState.assistanceMode)))
+                            .frame(width: proxy.size.width * min(1, Double(appState.activeQuestionNumber) / Double(total)), height: 2)
+                            .animation(.spring(response: 0.5, dampingFraction: 0.85), value: appState.activeQuestionNumber)
+                    }
+                    .frame(height: 2)
+                    .padding(.horizontal, 14)
+                }
+            }
             .overlay(
                 Capsule()
                     .stroke(
-                        (appState.isAutomationPaused ? OverlayStyle.warningAmber : Color.white).opacity(0.28),
+                        (appState.isAutomationPaused ? OverlayStyle.warningAmber : OC.tint(for: appState.assistanceMode)).opacity(0.45),
                         lineWidth: 1
                     )
             )
+            .shadow(color: OC.tint(for: appState.assistanceMode).opacity(0.25), radius: 10, y: 2)
             .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
 
             if let alertText = activeAlertBanner {
@@ -643,24 +669,45 @@ private struct HighlightBoxView: View {
     let rect: CGRect
     let tint: Color
     @State private var opacity: Double = 0
+    @State private var scale: CGFloat = 1.08
+    @State private var ripple = false
+    @State private var breathe = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        RoundedRectangle(cornerRadius: 8)
-            .fill(tint.opacity(0.16))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(tint, lineWidth: 2)
-            )
-            .shadow(color: tint.opacity(0.45), radius: 6, x: 0, y: 0)
-            .shadow(color: .black.opacity(0.35), radius: 3, x: 0, y: 1)
-            .frame(width: rect.width, height: rect.height)
-            .position(x: rect.midX, y: rect.midY)
-            .opacity(opacity)
-            .onAppear {
-                withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
-                    opacity = 1
-                }
+        ZStack {
+            // One-shot ripple that draws the eye to the answer.
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(tint, lineWidth: 2)
+                .scaleEffect(ripple ? 1.18 : 1)
+                .opacity(ripple ? 0 : 0.8)
+
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(tint.opacity(breathe ? 0.22 : 0.14))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(tint, lineWidth: 2)
+                )
+                .shadow(color: tint.opacity(breathe ? 0.7 : 0.4), radius: breathe ? 10 : 6)
+                .shadow(color: .black.opacity(0.35), radius: 3, x: 0, y: 1)
+        }
+        .frame(width: rect.width, height: rect.height)
+        .scaleEffect(scale)
+        .position(x: rect.midX, y: rect.midY)
+        .opacity(opacity)
+        .onAppear {
+            withAnimation(.spring(response: 0.32, dampingFraction: 0.7)) {
+                opacity = 1
+                scale = 1
             }
+            guard !reduceMotion else { return }
+            withAnimation(.easeOut(duration: 0.75)) {
+                ripple = true
+            }
+            withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true).delay(0.4)) {
+                breathe = true
+            }
+        }
     }
 }
 
@@ -669,26 +716,36 @@ private struct PulsingDotView: View {
     @State private var isPulsing = false
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 7) {
             Circle()
-                .fill(OverlayStyle.emeraldGreen)
+                .fill(OC.brandGradient)
                 .frame(width: 9, height: 9)
                 .scaleEffect(isPulsing ? 1.25 : 0.78)
-                .opacity(isPulsing ? 1.0 : 0.42)
-                .shadow(color: OverlayStyle.emeraldGreen.opacity(0.7), radius: 4)
+                .opacity(isPulsing ? 1.0 : 0.5)
+                .shadow(color: OC.indigo.opacity(0.8), radius: 4)
 
-            if let statusText, !statusText.isEmpty {
-                Text(statusText)
-                    .font(.system(.caption2, design: .rounded).weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.92))
-                    .lineLimit(1)
+            Text((statusText?.isEmpty == false ? statusText : nil) ?? "Thinking…")
+                .font(.system(.caption2, design: .rounded).weight(.semibold))
+                .foregroundStyle(.white.opacity(0.92))
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background {
+            ZStack {
+                Capsule().fill(Color.black.opacity(0.8))
+                // Sweeping shimmer so it reads as "working" even in peripheral vision.
+                GeometryReader { proxy in
+                    LinearGradient(colors: [.clear, OC.cyan.opacity(0.35), OC.violet.opacity(0.35), .clear], startPoint: .leading, endPoint: .trailing)
+                        .frame(width: proxy.size.width * 0.6)
+                        .offset(x: isPulsing ? proxy.size.width : -proxy.size.width * 0.6)
+                }
+                .clipShape(Capsule())
             }
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 6)
-        .background(Color.black.opacity(0.76), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.15), lineWidth: 1))
         .onAppear {
-            withAnimation(.easeInOut(duration: 0.65).repeatForever(autoreverses: true)) {
+            withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
                 isPulsing = true
             }
         }

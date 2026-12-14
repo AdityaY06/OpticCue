@@ -8,25 +8,34 @@ struct ConnectionsHubSections: View {
     let onUpgrade: () -> Void
 
     @State private var showingConnectSheet = false
+    @State private var sheetChoiceID: String?
     @State private var refreshingID: UUID?
 
     var body: some View {
         Section {
             if appState.connections.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Connect each AI provider once. OpticCue discovers every model on that key, rates its accuracy, speed and vision support, and builds the failover waterfall for you.")
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Pick a provider to start — all four have free keys, no credit card. OpticCue discovers every model on the key, rates it, and builds the failover order for you.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                        quickConnectCard(id: "gemini", title: "Google Gemini", detail: "Best all-rounder · reads screenshots", icon: "sparkles", tint: OC.indigo)
+                        quickConnectCard(id: "groq", title: "Groq", detail: "Fastest answers · ~1,000/day", icon: "bolt.fill", tint: OC.amber)
+                        quickConnectCard(id: "openrouter", title: "OpenRouter", detail: "Dozens of “:free” models", icon: "point.3.connected.trianglepath.dotted", tint: OC.violet)
+                        quickConnectCard(id: "mistral", title: "Mistral", detail: "Free Experiment tier", icon: "wind", tint: OC.rose)
+                    }
                 }
+                .padding(.vertical, 4)
             } else {
                 ForEach(appState.connections) { connection in
                     connectionRow(connection)
                 }
             }
             Button {
+                sheetChoiceID = nil
                 showingConnectSheet = true
             } label: {
-                Label("Connect a Provider…", systemImage: "plus.circle.fill")
+                Label(appState.connections.isEmpty ? "Other Provider…" : "Connect Another Provider…", systemImage: "plus.circle.fill")
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
@@ -34,7 +43,7 @@ struct ConnectionsHubSections: View {
             Text("Connected Providers")
         }
         .sheet(isPresented: $showingConnectSheet) {
-            ConnectProviderSheet(appState: appState) {
+            ConnectProviderSheet(appState: appState, initialChoiceID: sheetChoiceID) {
                 onPoolChanged()
             }
         }
@@ -163,6 +172,30 @@ struct ConnectionsHubSections: View {
         Self.freeProviders.filter { !$0.isConnected(appState) }
     }
 
+    private func quickConnectCard(id: String, title: String, detail: String, icon: String, tint: Color) -> some View {
+        Button {
+            sheetChoiceID = id
+            showingConnectSheet = true
+        } label: {
+            HStack(spacing: 10) {
+                IconTile(systemName: icon, tint: tint, size: 30)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text(title).font(.system(size: 12.5, weight: .semibold))
+                        Chip(text: "FREE", tint: OC.mint)
+                    }
+                    Text(detail).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "plus.circle.fill")
+                    .foregroundStyle(tint)
+            }
+            .ocCard(tint: tint, padding: 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
     private func rearrangeIfAuto() {
         guard appState.autoArrangeWaterfall, !appState.connections.isEmpty else { return }
         appState.arrangeWaterfall()
@@ -264,6 +297,7 @@ struct ConnectionsHubSections: View {
 /// Provider picker + key entry; validates the key by listing models before saving anything.
 private struct ConnectProviderSheet: View {
     @ObservedObject var appState: AppState
+    var initialChoiceID: String? = nil
     let onConnected: () -> Void
     @Environment(\.dismiss) private var dismiss
 
@@ -364,6 +398,12 @@ private struct ConnectProviderSheet: View {
         }
         .padding(20)
         .frame(width: 520)
+        .onAppear {
+            if let initialChoiceID, let choice = Self.choices.first(where: { $0.id == initialChoiceID }) {
+                selection = choice
+                baseURL = choice.baseURL
+            }
+        }
     }
 
     private func connect() {

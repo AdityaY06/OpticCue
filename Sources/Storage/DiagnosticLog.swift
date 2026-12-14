@@ -54,7 +54,7 @@ final class DiagnosticLog: ObservableObject {
     }
 
     func buildSummaryReport(appState: AppState, licenseManager: LicenseManager) -> String {
-        let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.2.0"
+        let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.3.0"
         let buildNumber = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "3"
         let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
         let screenScales = NSScreen.screens.enumerated().map { index, screen in
