@@ -13,13 +13,16 @@ targets:
     platform: macOS
     sources:
       - path: Sources
+      - path: Resources/docs2md
+        type: folder
+        buildPhase: resources
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
         PRODUCT_NAME: OpticCue
         PRODUCT_BUNDLE_IDENTIFIER: com.sinofgreed.opticcue
-        MARKETING_VERSION: "2.1.0"
-        CURRENT_PROJECT_VERSION: "3"
+        MARKETING_VERSION: "2.2.0"
+        CURRENT_PROJECT_VERSION: "4"
         SWIFT_VERSION: "6.0"
         ENABLE_HARDENED_RUNTIME: YES
         ARCHS: "arm64 x86_64"
@@ -42,8 +45,8 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         PRODUCT_NAME: OpticCueTests
         SWIFT_VERSION: "6.0"
-        MARKETING_VERSION: "2.1.0"
-        CURRENT_PROJECT_VERSION: "3"
+        MARKETING_VERSION: "2.2.0"
+        CURRENT_PROJECT_VERSION: "4"
     dependencies:
       - target: OpticCue
 schemes:

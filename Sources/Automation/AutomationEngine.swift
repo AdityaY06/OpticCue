@@ -104,6 +104,11 @@ final class AutomationEngine: ObservableObject {
             return navPlan?.resolveTarget(forNextQuestion: currentQuestionIndex)
         }
 
+        /// Undo an advance whose click never turned the page, so Resume retries the same question.
+        mutating func revertAdvance() {
+            currentQuestionIndex = max(1, currentQuestionIndex - 1)
+        }
+
         private static func sha256Hex(_ text: String) -> String {
             let digest = SHA256.hash(data: Data(text.utf8))
             return digest.map { String(format: "%02x", $0) }.joined()
@@ -167,22 +172,21 @@ final class AutomationEngine: ObservableObject {
     nonisolated static let minimumConfidenceThreshold: Double = 0.70
     nonisolated static let manualMoveThresholdPoints: CGFloat = 45.0
     nonisolated static let syntheticMoveGraceDuration: Duration = .milliseconds(150)
-    nonisolated static let postAnswerWaitDuration: Duration = .milliseconds(300)
+    nonisolated static let postAnswerWaitDuration: Duration = .milliseconds(350)
     nonisolated static let multiSelectStaggerDuration: Duration = .milliseconds(180)
     nonisolated static let pageTurnPollInterval: Duration = .milliseconds(150)
-    nonisolated static let pageTurnInitialTimeout: Duration = .milliseconds(2500)
+    nonisolated static let pageTurnInitialTimeout: Duration = .milliseconds(2200)
     nonisolated static let pageTurnRetryTimeout: Duration = .milliseconds(1500)
     nonisolated static let pageTurnSettleDelay: Duration = .milliseconds(150)
     nonisolated static let pageSettlePollInterval: Duration = .milliseconds(200)
     nonisolated static let pageSettleMaxTimeout: Duration = .milliseconds(3000)
     nonisolated static let pageSettleMinChars: Int = 15
-    nonisolated static let pageTurnJaccardThreshold: Double = 0.75
+    nonisolated static let pageTurnJaccardThreshold: Double = 0.78
     nonisolated static let pageTurnHammingThreshold: Int = 6
     nonisolated static let continuousSafetyCap: Int = 100
-    nonisolated static let keystrokeCadenceDelay: Duration = .milliseconds(20)
-    nonisolated static let clipboardRestoreDelay: Duration = .milliseconds(150)
+    nonisolated static let clipboardRestoreDelay: Duration = .milliseconds(260)
 
-    private struct PasteboardSnapshot {
+    struct PasteboardSnapshot {
         let items: [[NSPasteboard.PasteboardType: Data]]
 
         static func capture(from pasteboard: NSPasteboard) -> PasteboardSnapshot {
@@ -421,7 +425,9 @@ final class AutomationEngine: ObservableObject {
                     groundingMode: appState.groundingMode,
                     fullRowHighlight: appState.fullRowHighlight,
                     enableLowConfidenceVerification: appState.accuracyPreset == .maxAccuracy,
-                    slots: slots
+                    slots: slots,
+                    hybridMode: appState.hybridMode,
+                    localSlot: appState.localSlotCandidate
                 )
 
                 let result = try await LLMRouter.solveAndGround(
@@ -444,6 +450,7 @@ final class AutomationEngine: ObservableObject {
                 appState.isLoading = false
                 appState.isRetrying = false
                 appState.lastReasoning = result.reasoning
+                appState.lastCitations = result.citations
                 appState.lastAnswerSummary = result.optionsSummary
                 appState.lastConfidence = result.confidence
                 appState.lastLatencyMs = result.latencyMs
@@ -461,7 +468,8 @@ final class AutomationEngine: ObservableObject {
                         confidence: result.confidence,
                         providerName: result.servedProviderName ?? appState.provider.shortName,
                         modelName: result.servedModelName ?? appState.modelName,
-                        latencyMs: result.latencyMs ?? 0
+                        latencyMs: result.latencyMs ?? 0,
+                        citations: result.citations
                     )
                 )
 
@@ -528,6 +536,7 @@ final class AutomationEngine: ObservableObject {
 
                     guard let fieldPoint = resolveInputFieldPoint(
                         result: result,
+                        pin: appState.inputPinNormalized,
                         inQuartzRect: questionQuartzRect
                     ) else {
                         triggerManualReviewPause(
@@ -544,6 +553,7 @@ final class AutomationEngine: ObservableObject {
                     try await performAutoInput(
                         text: textToEnter,
                         fieldPoint: fieldPoint,
+                        isUserPinned: appState.inputPinNormalized != nil,
                         simulateKeystrokes: appState.simulateKeystrokes,
                         allowSubmitClicks: appState.allowSubmitClicks
                     )
@@ -607,55 +617,42 @@ final class AutomationEngine: ObservableObject {
 
                 appState.automationProgressText = "\(progressLabel) → Q\(nextIndex)..."
                 appState.statusMessage = "\(progressLabel): Advancing to Q\(nextIndex)..."
-                try await clickNavigationPoint(
-                    resolvedNav.point,
-                    allowSubmitClicks: appState.allowSubmitClicks
-                )
-
-                // Poll up to 2.5s (every 150ms) using dual OCR Jaccard + cropped dHash detection.
-                var turnResult = try await waitForDualSignalPageTurn(
+                // Escalation ladder: activated click -> re-activated click -> AXPress -> '>' chevron.
+                // Each rung is verified by the dual OCR-Jaccard + dHash page-turn check.
+                let turnResult = try await advanceWithEscalation(
+                    primaryPoint: resolvedNav.point,
+                    chevronPoint: stateMachine.navPlan?.fallbackNextPoint,
                     preOCRText: preOCRText,
                     preCroppedHash: preCroppedHash,
                     initialSequence: preClickSnapshot?.sequence,
-                    timeout: Self.pageTurnInitialTimeout,
+                    progressLabel: progressLabel,
+                    appState: appState,
                     liveFrameBuffer: liveFrameBuffer,
                     captureTargetProvider: captureTargetProvider
                 )
 
-                if !turnResult.turned {
-                    print(
-                        "[OpticCue][Auto] PageTurn initial 2.5s unchanged -> performing ONE retry click "
-                            + "| jaccard=\(String(format: "%.2f", turnResult.jaccardSimilarity)) "
-                            + "| dHashDelta=\(turnResult.hammingDistance)"
-                    )
-                    appState.statusMessage = "\(progressLabel): Retrying navigation click..."
-                    try await clickNavigationPoint(
-                        resolvedNav.point,
-                        allowSubmitClicks: appState.allowSubmitClicks
-                    )
-
-                    turnResult = try await waitForDualSignalPageTurn(
-                        preOCRText: preOCRText,
-                        preCroppedHash: preCroppedHash,
-                        initialSequence: liveFrameBuffer?.latestFrameSequence(),
-                        timeout: Self.pageTurnRetryTimeout,
-                        liveFrameBuffer: liveFrameBuffer,
-                        captureTargetProvider: captureTargetProvider
-                    )
-                }
-
                 print(
                     "[OpticCue][Auto] PageTurn \(progressLabel) -> Q\(nextIndex) "
                         + "| turned=\(turnResult.turned) "
-                        + "| jaccard=\(String(format: "%.2f", turnResult.jaccardSimilarity))(<0.75) "
+                        + "| jaccard=\(String(format: "%.2f", turnResult.jaccardSimilarity))(<\(Self.pageTurnJaccardThreshold)) "
                         + "| dHashDelta=\(turnResult.hammingDistance)(>=\(Self.pageTurnHammingThreshold))"
                 )
 
                 if !turnResult.turned {
-                    stateMachine.stopSession()
-                    appState.statusMessage = "Quiz complete (page unchanged)"
-                    DiagnosticLog.shared.record("Quiz complete (page unchanged at Q\(currentIndex))")
-                    onScheduleAnswerDismiss()
+                    // Never claim "complete" when the click simply failed: pause with the exact reason and target.
+                    let target = String(format: "(%.0f, %.0f)", resolvedNav.point.x, resolvedNav.point.y)
+                    let reason = "Paused: Q\(currentIndex) did not advance after all retries — check NavFrame target \(target)"
+                    stateMachine.revertAdvance()
+                    appState.activeQuestionNumber = stateMachine.currentQuestionIndex
+                    stateMachine.pauseSession(reason: reason)
+                    appState.isAutomationPaused = true
+                    appState.pausedReason = reason
+                    appState.statusMessage = reason
+                    appState.automationProgressText = "\(progressLabel) · stuck at \(target)"
+                    DiagnosticLog.shared.record(
+                        reason + String(format: " | jaccard=%.2f dHash=%d mode=%@",
+                                        turnResult.jaccardSimilarity, turnResult.hammingDistance, resolvedNav.modeDescription)
+                    )
                     return
                 }
 
@@ -744,6 +741,8 @@ final class AutomationEngine: ObservableObject {
         try checkPauseAndMouseMove()
         let savedCursor = AccessibilityHelper.currentMouseLocationQuartz()
         killSwitch.beginSyntheticWindow()
+        let restoreOwnWindows = AccessibilityHelper.makeOwnWindowsClickThrough()
+        defer { restoreOwnWindows() }
         do {
             try await operation()
             try await restoreSyntheticCursor(to: savedCursor)
@@ -778,7 +777,11 @@ final class AutomationEngine: ObservableObject {
         try await withSyntheticPointerWindow {
             for (index, point) in targetPoints.enumerated() {
                 try Task.checkCancellation()
-                try await AccessibilityHelper.postLeftClick(at: point)
+                if index == 0 {
+                    try await AccessibilityHelper.postActivatedLeftClick(at: point)
+                } else {
+                    try await AccessibilityHelper.postLeftClick(at: point)
+                }
 
                 if index + 1 < targetPoints.count {
                     try await Task.sleep(for: Self.multiSelectStaggerDuration)
@@ -789,11 +792,21 @@ final class AutomationEngine: ObservableObject {
 
     private func resolveInputFieldPoint(
         result: LLMClient.GroundingResult,
+        pin: CGPoint?,
         inQuartzRect questionQuartzRect: CGRect
     ) -> CGPoint? {
+        // 1. User-placed purple InputPin always wins.
+        if let pin {
+            return CGPoint(
+                x: questionQuartzRect.minX + questionQuartzRect.width * pin.x,
+                y: questionQuartzRect.minY + questionQuartzRect.height * pin.y
+            )
+        }
+        // 2. Accessibility discovery of AXTextField / AXTextArea inside QuestionFrame.
         if let axCenter = AccessibilityHelper.findEditableTextFieldCenter(insideQuartzRect: questionQuartzRect) {
             return axCenter
         }
+        // 3. Model-grounded input box, then first highlight.
         if let inputBox = result.inputBoxRect,
            let clamped = OverlayView.validNormalizedRect(inputBox) {
             return AccessibilityHelper.quartzScreenPoint(
@@ -808,66 +821,215 @@ final class AutomationEngine: ObservableObject {
                 insideQuartzRect: questionQuartzRect
             )
         }
-        return nil
+        // 4. Last resort: answer boxes sit below the stem, so aim at the lower-centre of QuestionFrame.
+        //    performAutoInput still refuses to type unless an editable field actually takes focus there.
+        return Self.lowerCenterFallbackPoint(in: questionQuartzRect)
+    }
+
+    nonisolated static func lowerCenterFallbackPoint(in quartzRect: CGRect) -> CGPoint? {
+        guard quartzRect.width > 0, quartzRect.height > 0 else { return nil }
+        return CGPoint(x: quartzRect.midX, y: quartzRect.minY + quartzRect.height * 0.78)
+    }
+
+    /// One step of simulated typing. Kept pure so the chunking rules are unit-testable.
+    enum KeystrokeStep: Equatable, Sendable {
+        case text(String)
+        case key(virtualKey: CGKeyCode, shift: Bool)
+    }
+
+    /// Splits an answer into per-character Unicode steps; newline → Return (Shift+Return in multi-line fields so
+    /// chat-style boxes don't submit, a space in single-line fields), tab → Tab key.
+    nonisolated static func keystrokePlan(for text: String, singleLine: Bool) -> [KeystrokeStep] {
+        var steps: [KeystrokeStep] = []
+        for character in text {
+            switch character {
+            case "\n", "\r", "\r\n":
+                steps.append(singleLine ? .text(" ") : .key(virtualKey: 0x24, shift: true))
+            case "\t":
+                steps.append(.key(virtualKey: 0x30, shift: false))
+            default:
+                steps.append(.text(String(character)))
+            }
+        }
+        return steps
+    }
+
+    struct AutoInputError: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
     }
 
     private func performAutoInput(
         text: String,
         fieldPoint: CGPoint,
+        isUserPinned: Bool,
         simulateKeystrokes: Bool,
         allowSubmitClicks: Bool
     ) async throws {
         try await verifySafeClickTarget(fieldPoint, allowSubmitClicks: allowSubmitClicks)
 
         try await withSyntheticPointerWindow {
-            try await AccessibilityHelper.postLeftClick(at: fieldPoint)
-            try await Task.sleep(for: .milliseconds(60))
+            // Activate the owning app first: editors ignore keystrokes sent to a background window.
+            try await AccessibilityHelper.postActivatedLeftClick(at: fieldPoint)
+            try await Task.sleep(for: .milliseconds(80))
             try Task.checkCancellation()
 
-            // Clear existing draft text safely (Cmd+A + Backspace ONLY if field is non-empty).
-            if AccessibilityHelper.focusedElementHasNonEmptyDraftText() {
-                try await AccessibilityHelper.postKeyCombo(virtualKey: 0x00, flags: .maskCommand)
-                try await Task.sleep(for: .milliseconds(25))
-                try await AccessibilityHelper.postKeyCombo(virtualKey: 0x33)
-                try await Task.sleep(for: .milliseconds(25))
+            if !AccessibilityHelper.focusedElementIsEditable() {
+                if let element = AccessibilityHelper.editableElement(atQuartzPoint: fieldPoint) {
+                    AccessibilityHelper.focus(element)
+                    try await Task.sleep(for: .milliseconds(50))
+                }
+                if !AccessibilityHelper.focusedElementIsEditable() {
+                    try await AccessibilityHelper.postLeftClick(at: fieldPoint)
+                    try await Task.sleep(for: .milliseconds(80))
+                }
             }
+            // Without a confirmed text focus, Cmd+A / Backspace would act on the page itself.
+            // A user-placed pin is trusted even when the app exposes no AX text role.
+            guard isUserPinned || AccessibilityHelper.focusedElementIsEditable() else {
+                throw AutoInputError(message: "Input field did not take focus — place the purple Input Pin on it in Setup Mode")
+            }
+
+            try await clearFocusedField()
 
             if simulateKeystrokes {
-                for character in text {
-                    try Task.checkCancellation()
-                    if character == "\n" || character == "\r" {
-                        try await AccessibilityHelper.postKeyCombo(virtualKey: 0x24)
-                    } else {
-                        try await AccessibilityHelper.postUnicodeCharacter(String(character))
-                    }
-                    try await Task.sleep(for: Self.keystrokeCadenceDelay)
-                }
+                try await typeUnicode(text)
             } else {
-                let pasteboard = NSPasteboard.general
-                let snapshot = PasteboardSnapshot.capture(from: pasteboard)
-                var didRestore = false
-                defer {
-                    if !didRestore {
-                        snapshot.restore(to: pasteboard)
-                        didRestore = true
-                    }
+                try await pastePreservingClipboard(text)
+                if !Self.focusedValueContains(text) {
+                    DiagnosticLog.shared.record("Auto-Input: paste not reflected in field — falling back to keystrokes")
+                    try await clearFocusedField()
+                    try await typeUnicode(text)
                 }
+            }
 
-                pasteboard.clearContents()
-                pasteboard.setString(text, forType: .string)
-                try await Task.sleep(for: .milliseconds(20))
-                try await AccessibilityHelper.postKeyCombo(virtualKey: 0x09, flags: .maskCommand) // Cmd + V
-                try await Task.sleep(for: Self.clipboardRestoreDelay)
-                snapshot.restore(to: pasteboard)
-                didRestore = true
+            if !Self.focusedValueContains(text) {
+                DiagnosticLog.shared.record("Auto-Input: could not read back the entered text (field may hide its value)")
             }
         }
+    }
+
+    private func clearFocusedField() async throws {
+        try await AccessibilityHelper.postKeyCombo(virtualKey: 0x00, flags: .maskCommand) // Cmd+A
+        try await Task.sleep(for: .milliseconds(30))
+        try await AccessibilityHelper.postKeyCombo(virtualKey: 0x33) // Backspace
+        try await Task.sleep(for: .milliseconds(30))
+    }
+
+    /// Layout-independent typing via `keyboardSetUnicodeString`, one grapheme per event.
+    private func typeUnicode(_ text: String) async throws {
+        let isSingleLine = !AccessibilityHelper.focusedElementIsMultiline()
+        for step in Self.keystrokePlan(for: text, singleLine: isSingleLine) {
+            try Task.checkCancellation()
+            switch step {
+            case .text(let chunk):
+                try await AccessibilityHelper.postUnicodeCharacter(chunk)
+            case .key(let virtualKey, let shift):
+                try await AccessibilityHelper.postKeyCombo(virtualKey: virtualKey, flags: shift ? .maskShift : [])
+            }
+            // 15–30ms human-like jitter keeps rate-limited editors (Monaco, CodeMirror) from dropping characters.
+            try await Task.sleep(for: .milliseconds(Int.random(in: 15...30)))
+        }
+    }
+
+    private func pastePreservingClipboard(_ text: String) async throws {
+        let pasteboard = NSPasteboard.general
+        let snapshot = PasteboardSnapshot.capture(from: pasteboard)
+        defer { snapshot.restore(to: pasteboard) }
+
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        try await Task.sleep(for: .milliseconds(50))
+        try await AccessibilityHelper.postKeyCombo(virtualKey: 0x09, flags: .maskCommand) // Cmd+V
+        // Electron/Chromium read the pasteboard asynchronously; restore only after it has been consumed.
+        try await Task.sleep(for: Self.clipboardRestoreDelay)
+    }
+
+    /// True when the focused field's value is unreadable (cannot verify) or contains the answer.
+    private static func focusedValueContains(_ text: String) -> Bool {
+        guard let value = AccessibilityHelper.focusedElementValue() else { return true }
+        func squash(_ s: String) -> String {
+            s.lowercased().filter { !$0.isWhitespace }
+        }
+        let needle = String(squash(text).prefix(24))
+        return needle.isEmpty || squash(value).contains(needle)
+    }
+
+    private enum AdvanceRung: String {
+        case activatedClick = "activated click"
+        case reactivatedClick = "re-activated click"
+        case accessibilityPress = "AXPress"
+        case chevronClick = "'>' chevron click"
+    }
+
+    private func advanceWithEscalation(
+        primaryPoint: CGPoint,
+        chevronPoint: CGPoint?,
+        preOCRText: String,
+        preCroppedHash: UInt64,
+        initialSequence: UInt64?,
+        progressLabel: String,
+        appState: AppState,
+        liveFrameBuffer: LiveFrameBuffer?,
+        captureTargetProvider: @escaping @MainActor () -> ScreenCaptureService.CaptureTarget?
+    ) async throws -> PageTurnCheck {
+        var rungs: [AdvanceRung] = [.activatedClick, .reactivatedClick, .accessibilityPress]
+        if let chevronPoint, hypot(chevronPoint.x - primaryPoint.x, chevronPoint.y - primaryPoint.y) > 6 {
+            rungs.append(.chevronClick)
+        }
+
+        var latest = PageTurnCheck(turned: false, jaccardSimilarity: 1.0, hammingDistance: 0)
+        for (attempt, rung) in rungs.enumerated() {
+            try Task.checkCancellation()
+            try checkPauseAndMouseMove()
+            if attempt > 0 {
+                appState.statusMessage = "\(progressLabel): Page unchanged — retrying (\(rung.rawValue))..."
+            }
+
+            switch rung {
+            case .activatedClick, .reactivatedClick:
+                try await clickNavigationPoint(primaryPoint, allowSubmitClicks: appState.allowSubmitClicks)
+            case .accessibilityPress:
+                try await verifySafeClickTarget(primaryPoint, allowSubmitClicks: appState.allowSubmitClicks)
+                await AccessibilityHelper.activateOwningApplication(atQuartzPoint: primaryPoint)
+                if !AccessibilityHelper.pressAccessibilityElement(atQuartzPoint: primaryPoint) {
+                    DiagnosticLog.shared.record("\(progressLabel): AXPress unavailable at nav target")
+                    continue
+                }
+            case .chevronClick:
+                guard let chevronPoint else { continue }
+                try await clickNavigationPoint(chevronPoint, allowSubmitClicks: appState.allowSubmitClicks)
+            }
+
+            latest = try await waitForDualSignalPageTurn(
+                preOCRText: preOCRText,
+                preCroppedHash: preCroppedHash,
+                initialSequence: attempt == 0 ? initialSequence : liveFrameBuffer?.latestFrameSequence(),
+                timeout: attempt == 0 ? Self.pageTurnInitialTimeout : Self.pageTurnRetryTimeout,
+                liveFrameBuffer: liveFrameBuffer,
+                captureTargetProvider: captureTargetProvider
+            )
+            print(
+                "[OpticCue][Auto] Advance rung \(attempt + 1)/\(rungs.count) (\(rung.rawValue)) "
+                    + "| turned=\(latest.turned) "
+                    + "| jaccard=\(String(format: "%.2f", latest.jaccardSimilarity)) "
+                    + "| dHashDelta=\(latest.hammingDistance)"
+            )
+            if latest.turned {
+                if attempt > 0 {
+                    DiagnosticLog.shared.record("\(progressLabel): advanced via \(rung.rawValue)")
+                }
+                return latest
+            }
+        }
+        DiagnosticLog.shared.record("\(progressLabel): page unchanged after \(rungs.count) advance attempts")
+        return latest
     }
 
     private func clickNavigationPoint(_ nextPoint: CGPoint, allowSubmitClicks: Bool) async throws {
         try await verifySafeClickTarget(nextPoint, allowSubmitClicks: allowSubmitClicks)
         try await withSyntheticPointerWindow {
-            try await AccessibilityHelper.postLeftClick(at: nextPoint)
+            try await AccessibilityHelper.postActivatedLeftClick(at: nextPoint)
         }
     }
 
@@ -1049,7 +1211,14 @@ final class AutomationEngine: ObservableObject {
     ) -> PageTurnCheck {
         let jaccard = ocrJaccardSimilarity(between: preOCRText, and: postOCRText)
         let hamming = hammingDistance(preCroppedHash, postCroppedHash)
-        let turned = (jaccard < jaccardThreshold) || (hamming >= dHashThreshold)
+        // A changed "QUESTION X OF Y" header is the strongest signal that the page advanced.
+        let headerChanged: Bool = {
+            guard let before = questionHeaderNumber(in: preOCRText),
+                  let after = questionHeaderNumber(in: postOCRText)
+            else { return false }
+            return before != after
+        }()
+        let turned = headerChanged || (jaccard < jaccardThreshold) || (hamming >= dHashThreshold)
         return PageTurnCheck(
             turned: turned,
             jaccardSimilarity: jaccard,
@@ -1072,8 +1241,34 @@ final class AutomationEngine: ObservableObject {
         return Double(intersection) / Double(union)
     }
 
+    /// Parses "Question 3 of 15", "Q 3/15", "Question 3" style headers.
+    nonisolated static func questionHeaderNumber(in text: String) -> Int? {
+        let pattern = #"(?i)\bq(?:uestion|ues\.?|n)?\.?\s*#?\s*(\d{1,3})\s*(?:of|/|out\s+of)\s*\d{1,3}\b"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let range = Range(match.range(at: 1), in: text)
+        else {
+            return nil
+        }
+        return Int(text[range])
+    }
+
+    /// Countdown timers ("12:34", "00:05:09", "Time left 5 min") change every second; drop them so a ticking
+    /// clock never looks like a page turn (or hides a missing one).
+    nonisolated static func stripTimers(from text: String) -> String {
+        let patterns = [
+            #"\b\d{1,2}:\d{2}(?::\d{2})?\b"#,
+            #"(?i)\b(?:time\s+(?:left|remaining)|remaining\s+time)\b[^\n]*"#,
+        ]
+        var result = text
+        for pattern in patterns {
+            result = result.replacingOccurrences(of: pattern, with: " ", options: .regularExpression)
+        }
+        return result
+    }
+
     private nonisolated static func normalizedOCRTokenSet(from raw: String) -> Set<String> {
-        let lowered = raw.lowercased()
+        let lowered = stripTimers(from: raw).lowercased()
         var tokens = Set<String>()
         var current = ""
 

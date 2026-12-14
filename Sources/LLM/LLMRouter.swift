@@ -20,19 +20,25 @@ enum LLMRouter {
         let fullRowHighlight: Bool
         let enableLowConfidenceVerification: Bool
         let slots: [SlotCandidate]
+        let hybridMode: AppState.HybridMode
+        let localSlot: SlotCandidate?
 
         init(
             assistanceMode: AppState.AssistanceMode,
             groundingMode: AppState.GroundingMode,
             fullRowHighlight: Bool,
             enableLowConfidenceVerification: Bool = false,
-            slots: [SlotCandidate]
+            slots: [SlotCandidate],
+            hybridMode: AppState.HybridMode = .apiOnly,
+            localSlot: SlotCandidate? = nil
         ) {
             self.assistanceMode = assistanceMode
             self.groundingMode = groundingMode
             self.fullRowHighlight = fullRowHighlight
             self.enableLowConfidenceVerification = enableLowConfidenceVerification
             self.slots = slots
+            self.hybridMode = localSlot == nil ? .apiOnly : hybridMode
+            self.localSlot = localSlot
         }
 
         var maxTokens: Int {
@@ -72,6 +78,8 @@ enum LLMRouter {
         let confidence: Double?
         let mode: String?
         let input_text: String?
+        let input_answer: String?
+        let citations: [String]?
         let input_box_2d: [Int]?
         let selected_options: [String]?
         let answer_text: String?
@@ -180,6 +188,8 @@ enum LLMRouter {
     }
 
     nonisolated static let requestTimeoutSeconds: TimeInterval = 12.0
+    /// On-device models may need to load into memory first; CPU-only Macs are slower still.
+    nonisolated static let localRequestTimeoutSeconds: TimeInterval = 120.0
     nonisolated static let lowConfidenceThreshold: Double = 0.70
 
     /// Byte-identical system prompt enforced across every provider and call for prompt caching.
@@ -197,7 +207,9 @@ enum LLMRouter {
       "is_multi_select": false,
       "mode": "mcq_single",
       "input_text": null,
+      "input_answer": null,
       "input_box_2d": null,
+      "citations": [],
       "confidence": 0.95
     }
 
@@ -207,6 +219,8 @@ enum LLMRouter {
     - Multi-select MCQ ("Choose all that apply", "Select all", checkboxes): set "is_multi_select": true, "mode": "mcq_multi", and include EVERY correct choice in "answers".
     - For each item in "answers": set "label" to the option letter/number (e.g. "A", "B", "1") or "" if unbadged, "text" to the exact option text from the screen, "row_id" to the matching [id] from OCR rows (or null), and "box_2d" to [ymin, xmin, ymax, xmax] (0..1000 top-left) when a screenshot is attached.
     - For text-input / fill-in-the-blank ("text_input"): set "mode": "text_input", "is_multi_select": false, put the exact answer string to type in "input_text" (and in "answers": [{"label": "", "text": "<answer>"}]), and set "input_box_2d" to [ymin, xmin, ymax, xmax] (0..1000 top-left) if visible.
+    - "input_answer" (text_input only): the final ready-to-paste text exactly as it should appear in the box. No markdown fences, no quotes around it, no "The answer is" prefix, no explanation unless the question asks for one. For code answers keep real newlines and indentation.
+    - If <reference_notes> are provided and you used one, list its source label(s) in "citations" (e.g. "notes.pdf › p.12"); otherwise return [].
     - Output raw JSON only, with no markdown fences or extra prose.
     """
 
@@ -368,7 +382,7 @@ enum LLMRouter {
         answerCache: AnswerCache = .shared,
         onStatusUpdate: LLMClient.StatusHandler? = nil
     ) async throws -> LLMClient.GroundingResult {
-        let prepared = try await preparePromptInput(
+        var prepared = try await preparePromptInput(
             image: image,
             groundingMode: config.groundingMode,
             assistanceMode: config.assistanceMode,
@@ -402,9 +416,204 @@ enum LLMRouter {
             )
         }
 
-        await quotaEngine.syncConfiguredSlots(config.slots)
+        // Local RAG: ground the prompt in the user's own PDF / Markdown notes when relevant.
+        let questionText = prepared.visualRows.map(\.fullText).joined(separator: "\n")
+        var referenceLabels: [String] = []
+        if !questionText.isEmpty,
+           let reference = await KnowledgeBase.shared.referenceContext(forQuestion: questionText, slots: config.slots) {
+            await onStatusUpdate?("Grounding with your notes...")
+            prepared = prepared.withVerificationHint(reference.block)
+            referenceLabels = reference.labels
+        }
 
-        let enabledSlots = config.slots.filter { $0.isEnabled }
+        var result = try await dispatchHybrid(
+            prepared: prepared,
+            config: config,
+            quotaEngine: quotaEngine,
+            answerCache: answerCache,
+            onStatusUpdate: onStatusUpdate
+        )
+        result.citations = resolveCitations(
+            modelCitations: result.citations,
+            reasoning: result.reasoning,
+            labels: referenceLabels
+        )
+        return result
+    }
+
+    private static func dispatchHybrid(
+        prepared: PreparedPromptInput,
+        config: RouteRequestConfig,
+        quotaEngine: QuotaEngine,
+        answerCache: AnswerCache,
+        onStatusUpdate: LLMClient.StatusHandler?
+    ) async throws -> LLMClient.GroundingResult {
+
+        // Every slot the request may touch is synced once, so quota history of unused slots is never pruned.
+        let allSlots = config.slots + (config.localSlot.map { [$0] } ?? [])
+        await quotaEngine.syncConfiguredSlots(allSlots)
+
+        let apiSlots = config.slots
+        guard let localSlot = config.localSlot else {
+            return try await runWaterfall(prepared: prepared, slots: apiSlots, config: config, quotaEngine: quotaEngine, answerCache: answerCache, onStatusUpdate: onStatusUpdate)
+        }
+
+        switch config.hybridMode {
+        case .apiOnly:
+            return try await runWaterfall(prepared: prepared, slots: apiSlots, config: config, quotaEngine: quotaEngine, answerCache: answerCache, onStatusUpdate: onStatusUpdate)
+        case .localOnly:
+            return try await runWaterfall(prepared: prepared, slots: [localSlot], config: config, quotaEngine: quotaEngine, answerCache: answerCache, onStatusUpdate: onStatusUpdate)
+        case .localFirst:
+            return try await runWaterfall(prepared: prepared, slots: [localSlot] + apiSlots, config: config, quotaEngine: quotaEngine, answerCache: answerCache, onStatusUpdate: onStatusUpdate)
+        case .apiFirst:
+            return try await runWaterfall(prepared: prepared, slots: apiSlots + [localSlot], config: config, quotaEngine: quotaEngine, answerCache: answerCache, onStatusUpdate: onStatusUpdate)
+        case .race, .crossCheck:
+            return try await runParallel(
+                prepared: prepared,
+                apiSlots: apiSlots,
+                localSlot: localSlot,
+                crossCheck: config.hybridMode == .crossCheck,
+                config: config,
+                quotaEngine: quotaEngine,
+                answerCache: answerCache,
+                onStatusUpdate: onStatusUpdate
+            )
+        }
+    }
+
+    // MARK: - Hybrid Local + API Execution
+
+    private enum ParallelOutcome: Sendable {
+        case api(Result<LLMClient.GroundingResult, Error>)
+        case local(Result<LLMClient.GroundingResult, Error>)
+    }
+
+    /// Runs the API waterfall and the on-device model concurrently.
+    /// Race: the first valid answer wins. Cross-check: waits for both, agreement boosts confidence,
+    /// disagreement keeps the more competent (API) answer unless the local one is clearly more confident.
+    private static func runParallel(
+        prepared: PreparedPromptInput,
+        apiSlots: [SlotCandidate],
+        localSlot: SlotCandidate,
+        crossCheck: Bool,
+        config: RouteRequestConfig,
+        quotaEngine: QuotaEngine,
+        answerCache: AnswerCache,
+        onStatusUpdate: LLMClient.StatusHandler?
+    ) async throws -> LLMClient.GroundingResult {
+        await onStatusUpdate?(crossCheck ? "Cross-checking on-device + API..." : "Racing on-device vs API...")
+        return try await withThrowingTaskGroup(of: ParallelOutcome.self) { group in
+            group.addTask {
+                do {
+                    return .api(.success(try await runWaterfall(prepared: prepared, slots: apiSlots, config: config, quotaEngine: quotaEngine, answerCache: answerCache, onStatusUpdate: nil)))
+                } catch {
+                    return .api(.failure(error))
+                }
+            }
+            group.addTask {
+                do {
+                    return .local(.success(try await runWaterfall(prepared: prepared, slots: [localSlot], config: config, quotaEngine: quotaEngine, answerCache: answerCache, onStatusUpdate: nil)))
+                } catch {
+                    return .local(.failure(error))
+                }
+            }
+
+            var apiResult: Result<LLMClient.GroundingResult, Error>?
+            var localResult: Result<LLMClient.GroundingResult, Error>?
+            for try await outcome in group {
+                switch outcome {
+                case .api(let result): apiResult = result
+                case .local(let result): localResult = result
+                }
+                if !crossCheck {
+                    switch outcome {
+                    case .api(.success(let winner)):
+                        group.cancelAll()
+                        return annotate(winner, notice: "Race won by API")
+                    case .local(.success(let winner)):
+                        group.cancelAll()
+                        return annotate(winner, notice: "Race won by on-device model")
+                    default:
+                        break
+                    }
+                }
+            }
+
+            let api = try? apiResult?.get()
+            let local = try? localResult?.get()
+            switch (api, local) {
+            case let (api?, local?):
+                if answersAgree(api, local) {
+                    let boosted = min(1.0, max(api.confidence, local.confidence) + 0.1)
+                    return annotate(api, notice: "On-device model agrees", confidence: boosted)
+                }
+                if local.confidence >= api.confidence + 0.25 {
+                    return annotate(local, notice: "Models disagreed — on-device was more confident", confidence: local.confidence * 0.9)
+                }
+                return annotate(api, notice: "Models disagreed — kept API answer", confidence: min(api.confidence, 0.75))
+            case let (api?, nil):
+                return annotate(api, notice: "On-device model unavailable")
+            case let (nil, local?):
+                return annotate(local, notice: "API unavailable — answered on-device")
+            case (nil, nil):
+                if case .failure(let error)? = apiResult { throw error }
+                if case .failure(let error)? = localResult { throw error }
+                throw LLMClient.LLMError.invalidResponse("Neither the API nor the on-device model answered")
+            }
+        }
+    }
+
+    nonisolated static func answersAgree(_ lhs: LLMClient.GroundingResult, _ rhs: LLMClient.GroundingResult) -> Bool {
+        func norm(_ text: String) -> String {
+            text.lowercased().filter { $0.isLetter || $0.isNumber }
+        }
+        if lhs.solvedMode == .textInput || rhs.solvedMode == .textInput {
+            let a = norm(lhs.inputText ?? lhs.selectedOptions.joined())
+            let b = norm(rhs.inputText ?? rhs.selectedOptions.joined())
+            guard !a.isEmpty, !b.isEmpty else { return false }
+            return a == b || a.contains(b) || b.contains(a)
+        }
+        let a = Set(lhs.selectedOptions.map(norm).filter { !$0.isEmpty })
+        let b = Set(rhs.selectedOptions.map(norm).filter { !$0.isEmpty })
+        guard !a.isEmpty, !b.isEmpty else { return false }
+        return a == b
+    }
+
+    private nonisolated static func annotate(
+        _ result: LLMClient.GroundingResult,
+        notice: String,
+        confidence: Double? = nil
+    ) -> LLMClient.GroundingResult {
+        var annotated = LLMClient.GroundingResult(
+            solvedMode: result.solvedMode,
+            selectedOptions: result.selectedOptions,
+            highlightRects: result.highlightRects,
+            inputText: result.inputText,
+            inputBoxRect: result.inputBoxRect,
+            reasoning: result.reasoning,
+            servedProviderName: result.servedProviderName,
+            servedModelName: result.servedModelName,
+            latencyMs: result.latencyMs,
+            questionSnippet: result.questionSnippet,
+            ocrNormalizedText: result.ocrNormalizedText,
+            failoverNotice: [result.failoverNotice, notice].compactMap { $0 }.joined(separator: " · "),
+            confidence: confidence ?? result.confidence,
+            mode: result.mode,
+            wasCacheHit: result.wasCacheHit
+        )
+        annotated.citations = result.citations
+        return annotated
+    }
+
+    private static func runWaterfall(
+        prepared: PreparedPromptInput,
+        slots: [SlotCandidate],
+        config: RouteRequestConfig,
+        quotaEngine: QuotaEngine,
+        answerCache: AnswerCache,
+        onStatusUpdate: LLMClient.StatusHandler?
+    ) async throws -> LLMClient.GroundingResult {
+        let enabledSlots = slots.filter { $0.isEnabled }
         guard !enabledSlots.isEmpty else {
             throw LLMClient.LLMError.invalidResponse("No enabled API slots configured in Settings")
         }
@@ -592,49 +801,67 @@ enum LLMRouter {
                     continue
                 }
 
-                if httpError.statusCode == 404 && hasValidFallback {
-                    let fallbackBanner = "Failover -> \(fallbackModel)"
-                    await onStatusUpdate?(fallbackBanner)
-                    do {
-                        let fbStart = ContinuousClock.now
-                        let fbCompletion = try await executeSlotCall(
-                            slot: slot,
-                            model: fallbackModel,
-                            prepared: prepared,
-                            maxTokens: maxTokens(for: config.assistanceMode, modelName: fallbackModel)
-                        )
-                        let fbLatency = elapsedMilliseconds(since: fbStart)
-                        let fbResult = try parseAndFinalizeResult(
-                            completion: fbCompletion.parsed,
-                            headers: fbCompletion.headers,
-                            slot: slot,
-                            servedModelName: fallbackModel,
-                            latencyMs: fbLatency,
-                            failoverNotice: fallbackBanner,
-                            prepared: prepared,
-                            fullRowHighlight: config.fullRowHighlight
-                        )
-                        await quotaEngine.recordSuccess(
-                            for: slot,
-                            headers: fbCompletion.headers,
-                            inputTokens: fbCompletion.parsed.inputTokens,
-                            outputTokens: fbCompletion.parsed.outputTokens,
-                            explicitCostUSD: fbCompletion.parsed.explicitCostUSD
-                        )
-                        await finalizeQuotaAndCache(
-                            result: fbResult,
-                            slot: slot,
-                            failoverNotice: fallbackBanner,
-                            prepared: prepared,
-                            completionText: fbCompletion.parsed.text,
-                            quotaEngine: quotaEngine,
-                            answerCache: answerCache
-                        )
-                        return fbResult
-                    } catch let fallbackHTTP as HTTPErrorWithHeaders {
-                        lastError = LLMClient.LLMError.httpError(fallbackHTTP.statusCode, fallbackHTTP.message)
-                    } catch {
-                        lastError = error
+                if httpError.statusCode == 404 {
+                    // Retired / unknown model: walk the slot's fallback, then the catalog's
+                    // known-good model for this provider, before failing over to the next slot.
+                    var rescueModels: [String] = []
+                    if hasValidFallback { rescueModels.append(fallbackModel) }
+                    if let rescue = ModelCatalog.rescueModel(for: slot.provider),
+                       rescue != model, !rescueModels.contains(rescue) {
+                        rescueModels.append(rescue)
+                    }
+                    await MainActor.run {
+                        DiagnosticLog.shared.record("\(slot.name) 404 for \(model) -> trying \(rescueModels.joined(separator: ", "))")
+                    }
+                    for rescueModel in rescueModels {
+                        try Task.checkCancellation()
+                        let fallbackBanner = "Failover -> \(rescueModel)"
+                        await onStatusUpdate?(fallbackBanner)
+                        do {
+                            let fbStart = ContinuousClock.now
+                            let fbCompletion = try await executeSlotCall(
+                                slot: slot,
+                                model: rescueModel,
+                                prepared: prepared,
+                                maxTokens: maxTokens(for: config.assistanceMode, modelName: rescueModel)
+                            )
+                            let fbLatency = elapsedMilliseconds(since: fbStart)
+                            let fbResult = try parseAndFinalizeResult(
+                                completion: fbCompletion.parsed,
+                                headers: fbCompletion.headers,
+                                slot: slot,
+                                servedModelName: rescueModel,
+                                latencyMs: fbLatency,
+                                failoverNotice: fallbackBanner,
+                                prepared: prepared,
+                                fullRowHighlight: config.fullRowHighlight
+                            )
+                            await quotaEngine.recordSuccess(
+                                for: slot,
+                                headers: fbCompletion.headers,
+                                inputTokens: fbCompletion.parsed.inputTokens,
+                                outputTokens: fbCompletion.parsed.outputTokens,
+                                explicitCostUSD: fbCompletion.parsed.explicitCostUSD
+                            )
+                            await finalizeQuotaAndCache(
+                                result: fbResult,
+                                slot: slot,
+                                failoverNotice: fallbackBanner,
+                                prepared: prepared,
+                                completionText: fbCompletion.parsed.text,
+                                quotaEngine: quotaEngine,
+                                answerCache: answerCache
+                            )
+                            return fbResult
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch let fallbackHTTP as HTTPErrorWithHeaders {
+                            lastError = LLMClient.LLMError.httpError(fallbackHTTP.statusCode, fallbackHTTP.message)
+                            if fallbackHTTP.statusCode != 404 { break }
+                        } catch {
+                            lastError = error
+                            break
+                        }
                     }
                 }
 
@@ -949,7 +1176,7 @@ enum LLMRouter {
         let payload = try LLMClient.decodeJSON(UnifiedResponsePayload.self, from: rawText)
         let answerChoices = buildAnswerChoices(from: payload)
 
-        let rawInputText = payload.input_text?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawInputText = sanitizeInputAnswer(payload.input_answer) ?? sanitizeInputAnswer(payload.input_text)
         let fallbackAnswer = payload.answer_text?.trimmingCharacters(in: .whitespacesAndNewlines)
         let reasoningText = payload.reasoning?
             .split(whereSeparator: \.isWhitespace)
@@ -1028,7 +1255,7 @@ enum LLMRouter {
         let normalizedOCR = ocrLines.isEmpty ? nil : AnswerCache.normalizeOCRText(ocrLines)
         let snippet = buildQuestionSnippet(from: visualRows)
 
-        return LLMClient.GroundingResult(
+        var parsedResult = LLMClient.GroundingResult(
             solvedMode: resolvedMode,
             selectedOptions: selectedOptions,
             highlightRects: finalRects,
@@ -1045,6 +1272,77 @@ enum LLMRouter {
             mode: groundingMode,
             wasCacheHit: false
         )
+        parsedResult.citations = (payload.citations ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return parsedResult
+    }
+
+    /// Turns a model's text answer into exactly what should be typed: drops ``` fences, wrapping quotes and
+    /// "The answer is:" style prefixes, while keeping inner newlines and indentation for code.
+    nonisolated static func sanitizeInputAnswer(_ raw: String?) -> String? {
+        guard var text = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+        if text.lowercased() == "null" { return nil }
+
+        if text.hasPrefix("```") {
+            var lines = text.components(separatedBy: "\n")
+            lines.removeFirst()
+            if let last = lines.last, last.trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+                lines.removeLast()
+            }
+            text = lines.joined(separator: "\n")
+        }
+
+        let prefixPattern = #"^(?i)(?:the\s+)?(?:final\s+|correct\s+)?answer(?:\s+is)?\s*[:\-–]\s*"#
+        text = text.replacingOccurrences(of: prefixPattern, with: "", options: .regularExpression)
+
+        let quotePairs: [(Character, Character)] = [("\"", "\""), ("“", "”"), ("'", "'"), ("`", "`")]
+        for (open, close) in quotePairs where text.count >= 2 && text.first == open && text.last == close {
+            let inner = text.dropFirst().dropLast()
+            if !inner.contains(open) && !inner.contains(close) {
+                text = String(inner)
+            }
+            break
+        }
+
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Maps what the model cited ("[2]", "notes.pdf (p. 12)", a full label) onto the labels actually retrieved,
+    /// so a hallucinated source can never be shown. Also honours "[n]" references written in the reasoning.
+    nonisolated static func resolveCitations(modelCitations: [String], reasoning: String?, labels: [String]) -> [String] {
+        guard !labels.isEmpty else { return [] }
+        var resolved: [String] = []
+        func add(_ label: String) {
+            if !resolved.contains(label) { resolved.append(label) }
+        }
+        func indexRefs(in text: String) -> [Int] {
+            guard let regex = try? NSRegularExpression(pattern: #"\[(\d{1,2})\]"#) else { return [] }
+            return regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { match in
+                Range(match.range(at: 1), in: text).flatMap { Int(text[$0]) }
+            }
+        }
+
+        for citation in modelCitations {
+            let refs = indexRefs(in: citation) + (Int(citation).map { [$0] } ?? [])
+            if !refs.isEmpty {
+                refs.filter { (1...labels.count).contains($0) }.forEach { add(labels[$0 - 1]) }
+                continue
+            }
+            let lowered = citation.lowercased()
+            if let match = labels.first(where: { label in
+                let lowerLabel = label.lowercased()
+                let documentName = lowerLabel.components(separatedBy: " › ").first ?? lowerLabel
+                return lowerLabel == lowered || lowered.contains(documentName) || lowerLabel.contains(lowered)
+            }) {
+                add(match)
+            }
+        }
+        if let reasoning {
+            indexRefs(in: reasoning).filter { (1...labels.count).contains($0) }.forEach { add(labels[$0 - 1]) }
+        }
+        return resolved
     }
 
     private nonisolated static func buildAnswerChoices(from payload: UnifiedResponsePayload?) -> [LLMClient.AnswerChoice] {
@@ -1337,6 +1635,15 @@ enum LLMRouter {
                     "type": "STRING",
                     "nullable": true
                 ],
+                "input_answer": [
+                    "type": "STRING",
+                    "nullable": true
+                ],
+                "citations": [
+                    "type": "ARRAY",
+                    "items": ["type": "STRING"],
+                    "nullable": true
+                ],
                 "input_box_2d": [
                     "type": "ARRAY",
                     "items": ["type": "INTEGER"],
@@ -1508,7 +1815,7 @@ enum LLMRouter {
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = requestTimeoutSeconds
+        request.timeoutInterval = isLocalHostURL(url) ? localRequestTimeoutSeconds : requestTimeoutSeconds
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if !apiKey.isEmpty {
             request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")

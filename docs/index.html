@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>OpticCue — Native macOS Vision Overlay by SinOfGreed</title>
+  <title>OpticCue — Native macOS Vision Overlay &amp; Automation by SinOfGreed</title>
   <script defer src="https://cloud.umami.is/script.js" data-website-id="9dd05211-96ad-44d8-90d6-a02764bea642"></script>
   <style>
     :root { color-scheme: dark; }
@@ -12,12 +12,12 @@
       font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif;
       background: #0b0e11; color: #f3f4f6;
       min-height: 100vh; display: flex; align-items: center; justify-content: center;
-      padding: 32px 20px; line-height: 1.6;
+      padding: 36px 20px; line-height: 1.6;
     }
     .card {
-      max-width: 720px; width: 100%; background: #131820;
+      max-width: 800px; width: 100%; background: #131820;
       border: 1px solid #232b36; border-radius: 20px; padding: 40px 36px;
-      box-shadow: 0 24px 60px rgba(0,0,0,0.45);
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
     }
     .badge-row { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 20px; }
     .pill {
@@ -25,9 +25,9 @@
       background: rgba(16, 185, 129, 0.14); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.35);
     }
     .pill.muted { background: #1b222c; color: #9ca3af; border-color: #2c3543; }
-    h1 { font-size: 38px; letter-spacing: -0.02em; margin-bottom: 12px; }
+    h1 { font-size: 40px; letter-spacing: -0.025em; margin-bottom: 12px; }
     .sub { color: #9ca3af; font-size: 16px; margin-bottom: 28px; }
-    .actions { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 24px; }
+    .actions { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 22px; }
     .btn {
       display: inline-flex; align-items: center; justify-content: center;
       padding: 13px 22px; border-radius: 12px; font-weight: 600; font-size: 15px;
@@ -35,20 +35,76 @@
     }
     .btn-primary { background: #10b981; color: #052e1e; }
     .btn-primary:hover { background: #34d399; }
+    .btn-pro {
+      background: linear-gradient(135deg, #10b981, #059669);
+      color: #052e1e;
+    }
+    .btn-pro:hover { filter: brightness(1.1); }
     .btn-secondary { background: #1e2631; color: #e5e7eb; border: 1px solid #303a48; }
     .btn-secondary:hover { background: #273140; }
     .code-box {
       display: flex; align-items: center; justify-content: space-between; gap: 12px;
       background: #0b0e11; border: 1px solid #232b36; border-radius: 12px;
-      padding: 14px 16px; margin-bottom: 18px; overflow-x: auto;
+      padding: 14px 16px; margin-bottom: 16px; overflow-x: auto;
     }
     code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13.5px; color: #34d399; white-space: nowrap; }
     .copy-btn {
       background: #1e2631; color: #e5e7eb; border: 1px solid #303a48;
       border-radius: 8px; padding: 6px 12px; font-size: 12.5px; font-weight: 600; cursor: pointer;
+      flex-shrink: 0;
     }
-    .note { font-size: 13px; color: #9ca3af; margin-bottom: 28px; }
+    .copy-btn:hover { background: #273140; }
+    .note { font-size: 13px; color: #9ca3af; margin-bottom: 32px; }
     .note code { font-size: 12.5px; color: #e5e7eb; }
+
+    .section-title {
+      font-size: 13px; font-weight: 700; text-transform: uppercase;
+      letter-spacing: 0.08em; color: #9ca3af; margin-bottom: 14px;
+    }
+    .features {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 12px; margin-bottom: 32px;
+    }
+    .feat {
+      background: #0e1319; border: 1px solid #232b36; border-radius: 14px; padding: 16px;
+    }
+    .feat h3 { font-size: 15px; color: #f3f4f6; margin-bottom: 6px; }
+    .feat p { font-size: 13px; color: #9ca3af; line-height: 1.5; }
+
+    .pricing {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 16px; margin-bottom: 32px;
+    }
+    .tier {
+      background: #0e1319; border: 1px solid #232b36; border-radius: 16px;
+      padding: 22px; display: flex; flex-direction: column; justify-content: space-between;
+    }
+    .tier.featured {
+      border-color: rgba(16, 185, 129, 0.55);
+      background: linear-gradient(180deg, rgba(16, 185, 129, 0.09) 0%, #0e1319 55%);
+    }
+    .tier-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 6px; }
+    .tier-name { font-size: 18px; font-weight: 700; display: inline-flex; align-items: center; gap: 8px; }
+    .deal-tag {
+      font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em;
+      padding: 2px 8px; border-radius: 999px;
+      background: rgba(16, 185, 129, 0.18); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.4);
+    }
+    .tier-price { font-size: 20px; font-weight: 700; color: #34d399; white-space: nowrap; }
+    .tier-price .strike {
+      font-size: 13.5px; font-weight: 500; color: #6b7280;
+      text-decoration: line-through; margin-right: 6px;
+    }
+    .tier-price span.unit { font-size: 13px; font-weight: 500; color: #9ca3af; }
+    .tier-meta { font-size: 12px; color: #9ca3af; margin-bottom: 14px; }
+    .tier ul { list-style: none; margin-bottom: 20px; }
+    .tier li {
+      font-size: 13.5px; color: #d1d5db; padding: 5px 0;
+      display: flex; align-items: flex-start; gap: 8px;
+    }
+    .tier li::before { content: "✓"; color: #34d399; font-weight: 700; }
+    .tier .btn { width: 100%; padding: 11px 16px; font-size: 14px; }
+
     footer {
       border-top: 1px solid #232b36; padding-top: 20px;
       display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px;
@@ -56,33 +112,45 @@
     }
     footer a { color: #34d399; text-decoration: none; }
     footer a:hover { text-decoration: underline; }
+
+    @media (max-width: 540px) {
+      .card { padding: 28px 20px; }
+      h1 { font-size: 32px; }
+    }
   </style>
 </head>
 <body>
   <main class="card">
     <div class="badge-row">
       <span class="pill">macOS 14+ Universal</span>
-      <span class="pill muted">v1.0.0</span>
+      <span class="pill muted">v2.2.0</span>
       <span class="pill muted" id="dl-count">Downloads: …</span>
     </div>
 
     <h1>OpticCue</h1>
     <p class="sub">
-      A native macOS menu-bar vision overlay built with Swift 6, ScreenCaptureKit, and Apple Vision OCR.
-      Frame any window, press one hotkey, and highlight answers directly on screen.
+      A native macOS menu-bar vision overlay and automation engine built with Swift 6, ScreenCaptureKit,
+      and on-device Apple Vision OCR. Highlight answers, run fully automatic Auto-MCQ &amp; Auto-Input with
+      live click-target previews, and track daily API quotas with zero backend servers.
     </p>
 
     <div class="actions">
       <a class="btn btn-primary"
-         href="https://github.com/AdityaY06/OpticCue/releases/latest/download/OpticCue-1.0.0.dmg"
+         href="https://github.com/AdityaY06/OpticCue-Releases/releases/latest/download/OpticCue-2.2.0.dmg"
          data-umami-event="download-dmg">
-        Download DMG (v1.0.0)
+        Download DMG (v2.2.0)
+      </a>
+      <a class="btn btn-pro"
+         href="https://checkout.dodopayments.com/buy/pdt_0NtlFihYas3k8L6HHwVEV?quantity=1"
+         target="_blank" rel="noopener"
+         data-umami-event="click-subscribe">
+        Upgrade to Pro — ₹29/mo
       </a>
       <a class="btn btn-secondary"
-         href="https://github.com/AdityaY06/OpticCue"
+         href="https://github.com/AdityaY06/OpticCue-Releases"
          target="_blank" rel="noopener"
          data-umami-event="view-github">
-        View on GitHub
+        Releases
       </a>
     </div>
 
@@ -93,12 +161,84 @@
 
     <p class="note">
       Using the manual <code>.dmg</code>? Drag <strong>OpticCue</strong> to Applications, then run
-      <code>xattr -cr /Applications/OpticCue.app</code> once in Terminal before opening.
+      <code>xattr -cr /Applications/OpticCue.app</code> once in Terminal before opening. Grant
+      <strong>Screen Recording</strong> (and <strong>Accessibility</strong> for Auto modes) in System Settings.
     </p>
+
+    <div class="section-title">What’s New in v2.2</div>
+    <section class="features">
+      <div class="feat">
+        <h3>Free Mode — $0 AI</h3>
+        <p>Connect free Gemini, Groq, OpenRouter &amp; Mistral keys once. OpticCue ranks every model by accuracy, speed and vision and builds a free-only failover waterfall automatically.</p>
+      </div>
+      <div class="feat">
+        <h3>On-Device Gemma</h3>
+        <p>One-click install of the best Gemma model for your Mac via Ollama. Run it alone, as a backup, racing the API, or cross-checking answers — no API key needed.</p>
+      </div>
+      <div class="feat">
+        <h3>Your Notes as Context</h3>
+        <p>Drop in PDFs, slides, Markdown or whole folders. Local hybrid search grounds answers in your own notes and shows the exact source it used.</p>
+      </div>
+      <div class="feat">
+        <h3>Bulletproof Auto Modes</h3>
+        <p>Auto-MCQ verifies every page turn with escalating retries, and Auto-Input finds the text box itself, pastes without touching your clipboard, and types Unicode.</p>
+      </div>
+    </section>
+
+    <div class="section-title">Plans</div>
+    <section class="pricing">
+      <div class="tier">
+        <div>
+          <div class="tier-head">
+            <span class="tier-name">Free</span>
+            <span class="tier-price">₹0</span>
+          </div>
+          <div class="tier-meta">Free forever · No credit card</div>
+          <ul>
+            <li>Highlighter Mode (5 captures / day)</li>
+            <li>On-device Apple Vision OCR</li>
+            <li>Bring your own free Gemini, Groq or OpenRouter key</li>
+            <li>Local-only privacy, zero telemetry</li>
+          </ul>
+        </div>
+        <a class="btn btn-secondary"
+           href="https://github.com/AdityaY06/OpticCue-Releases/releases/latest/download/OpticCue-2.2.0.dmg"
+           data-umami-event="download-dmg">
+          Download Free
+        </a>
+      </div>
+
+      <div class="tier featured">
+        <div>
+          <div class="tier-head">
+            <span class="tier-name">Pro <span class="deal-tag">90% Off</span></span>
+            <span class="tier-price">
+              <span class="strike">₹290</span>₹29<span class="unit"> / mo</span>
+            </span>
+          </div>
+          <div class="tier-meta">Launch offer · Sales tax included</div>
+          <ul>
+            <li>Unlimited daily captures &amp; Session Review Log</li>
+            <li>Auto-MCQ, Auto-Input &amp; Smart AutoPilot with Pause/Resume</li>
+            <li>Free Mode: auto-ranked $0 model waterfall with live failover</li>
+            <li>On-device Gemma &amp; Knowledge Base (PDF / Markdown notes)</li>
+            <li>Activate on up to 2 Macs via License Key</li>
+          </ul>
+        </div>
+        <a class="btn btn-primary"
+           href="https://checkout.dodopayments.com/buy/pdt_0NtlFihYas3k8L6HHwVEV?quantity=1"
+           target="_blank" rel="noopener"
+           data-umami-event="click-subscribe">
+          Get Pro License Key
+        </a>
+      </div>
+    </section>
 
     <footer>
       <span>Built by <strong>SinOfGreed</strong></span>
       <span>
+        <a href="https://github.com/AdityaY06/OpticCue-Releases/releases" target="_blank" rel="noopener">All Releases</a>
+        &nbsp;·&nbsp;
         <a href="https://github.com/AdityaY06" target="_blank" rel="noopener">GitHub (@AdityaY06)</a>
       </span>
     </footer>
@@ -113,15 +253,16 @@
       setTimeout(() => (btn.textContent = "Copy"), 1800);
     });
 
-    fetch("https://api.github.com/repos/AdityaY06/OpticCue/releases")
+    fetch("https://api.github.com/repos/AdityaY06/OpticCue-Releases/releases")
       .then(r => r.json())
       .then(releases => {
+        if (!Array.isArray(releases)) throw new Error("Rate limited");
         const total = releases.reduce((sum, rel) =>
           sum + (rel.assets || []).reduce((a, asset) => a + (asset.download_count || 0), 0), 0);
         document.getElementById("dl-count").textContent = `Downloads: ${total.toLocaleString()}`;
       })
       .catch(() => {
-        document.getElementById("dl-count").textContent = "Free & Open Source";
+        document.getElementById("dl-count").textContent = "macOS 14+ Ready";
       });
   </script>
 </body>

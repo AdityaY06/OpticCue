@@ -48,6 +48,8 @@ enum LLMClient {
         let confidence: Double
         let mode: ResolvedGroundingMode
         let wasCacheHit: Bool
+        /// Knowledge Base sources the answer relied on, e.g. "notes.pdf › p.12 › Enzymes" (v2.2.0).
+        var citations: [String] = []
 
         init(
             solvedMode: SolvedQuestionMode = .mcqSingle,

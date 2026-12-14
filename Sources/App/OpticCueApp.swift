@@ -8,7 +8,7 @@ private enum AppBrand {
     static let githubURL = URL(string: "https://github.com/AdityaY06/OpticCue")!
 
     static var version: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1.0"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.2.0"
     }
 }
 
@@ -527,12 +527,24 @@ final class AppCoordinator: ObservableObject {
             return
         }
 
+        let solverLabel: String = {
+            if appState.hybridMode == .localOnly, let local = appState.localSlotCandidate {
+                return local.name
+            }
+            if appState.hybridMode.usesLocal && appState.localSlotCandidate != nil {
+                return "\(enabledSlots.first?.name ?? "API") + on-device"
+            }
+            return enabledSlots.first?.name ?? "API"
+        }()
+
         let routeConfig = LLMRouter.RouteRequestConfig(
             assistanceMode: .highlighter,
             groundingMode: appState.groundingMode,
             fullRowHighlight: appState.fullRowHighlight,
             enableLowConfidenceVerification: appState.accuracyPreset == .maxAccuracy,
-            slots: waterfallSlots
+            slots: waterfallSlots,
+            hybridMode: appState.hybridMode,
+            localSlot: appState.localSlotCandidate
         )
 
         appState.isCapturing = true
@@ -560,8 +572,8 @@ final class AppCoordinator: ObservableObject {
                 self.licenseManager.consumeFreeCaptureIfNeeded()
 
                 self.appState.statusMessage = routeConfig.groundingMode == .localOCR
-                    ? "Running Vision OCR & solving via \(enabledSlots[0].name)..."
-                    : "Solving via \(enabledSlots[0].name)..."
+                    ? "Running Vision OCR & solving via \(solverLabel)..."
+                    : "Solving via \(solverLabel)..."
 
                 let result = try await LLMRouter.solveAndGround(
                     image: captured.cgImage,
@@ -578,6 +590,7 @@ final class AppCoordinator: ObservableObject {
 
                 self.appState.isRetrying = false
                 self.appState.lastReasoning = result.reasoning
+                self.appState.lastCitations = result.citations
                 self.appState.lastAnswerSummary = result.optionsSummary
                 self.appState.lastConfidence = result.confidence
                 self.appState.lastLatencyMs = result.latencyMs
@@ -593,7 +606,8 @@ final class AppCoordinator: ObservableObject {
                         confidence: result.confidence,
                         providerName: result.servedProviderName ?? self.appState.provider.shortName,
                         modelName: result.servedModelName ?? self.appState.modelName,
-                        latencyMs: result.latencyMs ?? 0
+                        latencyMs: result.latencyMs ?? 0,
+                        citations: result.citations
                     )
                 )
 
@@ -625,6 +639,10 @@ final class AppCoordinator: ObservableObject {
     }
 
     private func validateWaterfallCredentialsOrShowError() -> Bool {
+        // An on-device model needs no API key; the router uses it even when no API slot is usable.
+        if appState.hybridMode.usesLocal && appState.localSlotCandidate != nil {
+            return true
+        }
         let waterfallSlots = activeQuotaSlots()
         let enabledSlots = waterfallSlots.filter { $0.isEnabled }
         if enabledSlots.isEmpty {
@@ -1195,13 +1213,16 @@ private struct MenuBarContentView: View {
             }
         }
 
+        RAGStatusPill(knowledgeBase: KnowledgeBase.shared)
+
         if appState.answerBadgeText != nil || appState.lastReasoning != nil {
             LastAnswerCardView(
                 badgeText: appState.answerBadgeText,
                 answerSummary: appState.lastAnswerSummary,
                 reasoning: appState.lastReasoning,
                 confidence: appState.lastConfidence,
-                latencyMs: appState.lastLatencyMs
+                latencyMs: appState.lastLatencyMs,
+                citations: appState.lastCitations
             )
         }
 
@@ -1337,6 +1358,10 @@ private struct SessionLogRowCard: View {
                 .lineLimit(2)
                 .help(entry.reasoning)
 
+            if !entry.citations.isEmpty {
+                CitationsLine(citations: entry.citations)
+            }
+
             Text("\(entry.providerName) · \(AppState.friendlyModelDisplayName(entry.modelName))")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
@@ -1415,6 +1440,7 @@ private struct LastAnswerCardView: View {
     let reasoning: String?
     let confidence: Double
     let latencyMs: Int?
+    var citations: [String] = []
 
     private var tint: Color {
         confidence < LLMRouter.lowConfidenceThreshold ? .orange : .green
@@ -1458,6 +1484,10 @@ private struct LastAnswerCardView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .help(reasoning)
             }
+
+            if !citations.isEmpty {
+                CitationsLine(citations: citations)
+            }
         }
         .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1466,6 +1496,51 @@ private struct LastAnswerCardView: View {
             RoundedRectangle(cornerRadius: 8)
                 .stroke(tint.opacity(0.28), lineWidth: 1)
         )
+    }
+}
+
+/// Compact "RAG: 4 docs active" pill with a quick on/off switch; hidden until the Knowledge Base has documents.
+private struct RAGStatusPill: View {
+    @ObservedObject var knowledgeBase: KnowledgeBase
+
+    var body: some View {
+        if !knowledgeBase.documents.isEmpty {
+            let active = knowledgeBase.activeDocumentCount
+            HStack(spacing: 6) {
+                Image(systemName: "book.closed.fill")
+                    .foregroundStyle(knowledgeBase.isEnabled ? .purple : .secondary)
+                Text(knowledgeBase.isEnabled
+                     ? "RAG: \(active) doc\(active == 1 ? "" : "s") active"
+                     : "RAG: off")
+                    .font(.caption.weight(.medium))
+                Spacer()
+                Toggle("", isOn: $knowledgeBase.isEnabled)
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .labelsHidden()
+                    .help("Ground answers in your Knowledge Base notes")
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color.purple.opacity(knowledgeBase.isEnabled ? 0.08 : 0.03), in: Capsule())
+        }
+    }
+}
+
+/// "From your notes: notes.pdf › p.12, Week4.md › Merge Sort" — shown under answers grounded by the Knowledge Base.
+private struct CitationsLine: View {
+    let citations: [String]
+
+    var body: some View {
+        Label {
+            Text(citations.joined(separator: " · "))
+                .lineLimit(2)
+                .help(citations.joined(separator: "\n"))
+        } icon: {
+            Image(systemName: "book.closed.fill")
+        }
+        .font(.caption2)
+        .foregroundStyle(.purple)
     }
 }
 
@@ -1549,6 +1624,18 @@ private struct APIFuelCardView: View {
                         .foregroundStyle(.primary)
 
                     Spacer()
+
+                    if summary.rows.contains(where: { $0.isCoolingDown || $0.isExhausted }) {
+                        Button {
+                            quotaEngine.resetAllCooldowns()
+                            DiagnosticLog.shared.record("Cooldowns reset manually")
+                        } label: {
+                            Label("Reset Cooldowns", systemImage: "arrow.counterclockwise.circle")
+                                .font(.caption2)
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Clear local cooldowns and daily locks so every slot is retried on the next request")
+                    }
 
                     if hasOpenRouter {
                         Button {
@@ -2016,7 +2103,7 @@ private struct OnboardingCard<Content: View>: View {
     }
 }
 
-// MARK: - 4-Tab Settings Window
+// MARK: - 6-Tab Settings Window
 
 private struct SettingsView: View {
     @ObservedObject var appState: AppState
@@ -2055,13 +2142,25 @@ private struct SettingsView: View {
 
                 apiPoolTab
                     .tabItem {
-                        Label("API Pool", systemImage: "square.stack.3d.up")
+                        Label("Connections", systemImage: "point.3.connected.trianglepath.dotted")
+                    }
+
+                LocalAISettingsView(appState: appState, runtime: OllamaRuntime.shared)
+                    .tabItem {
+                        Label("Local AI", systemImage: "desktopcomputer")
                     }
 
                 licenseHotkeysTab
                     .tabItem {
                         Label("License & Hotkeys", systemImage: "checkmark.seal")
                     }
+
+                KnowledgeBaseSettingsView(knowledgeBase: KnowledgeBase.shared) {
+                    KnowledgeBase.embeddingKey(from: coordinator.activeQuotaSlots(includeAPIKeys: true))
+                }
+                .tabItem {
+                    Label("Knowledge Base", systemImage: "books.vertical")
+                }
             }
             .padding(.top, 8)
 
@@ -2071,7 +2170,7 @@ private struct SettingsView: View {
                 .padding(.horizontal, 20)
                 .padding(.vertical, 10)
         }
-        .frame(width: 560, height: 550)
+        .frame(width: 680, height: 620)
         .onAppear {
             refreshSystemStatuses()
         }
@@ -2112,7 +2211,7 @@ private struct SettingsView: View {
                     if appState.accuracyPreset == .ultraFast
                         && appState.provider != .groq
                         && licenseManager.canUseMultiProviderPool {
-                        Button("Use Groq Llama 4") {
+                        Button("Use Groq Qwen 3.8") {
                             appState.applyGroqUltraFastPreset()
                             coordinator.syncQuotaEngine()
                             connectionTestResult = nil
@@ -2286,10 +2385,28 @@ private struct SettingsView: View {
                 }
 
                 HStack {
-                    Toggle("Simulate Keystrokes (20ms)", isOn: $appState.simulateKeystrokes)
+                    Toggle("Simulate Keystrokes (15–30ms)", isOn: $appState.simulateKeystrokes)
                     Spacer()
                     HelpTipButton(
                         text: "Types short-answer text character by character instead of pasting, helpful on quiz sites that block clipboard paste."
+                    )
+                }
+
+                HStack {
+                    Label(
+                        appState.inputPinNormalized == nil
+                            ? "Input Pin: auto-detect text field"
+                            : "Input Pin: placed",
+                        systemImage: "scope"
+                    )
+                    .font(.callout)
+                    Spacer()
+                    if appState.inputPinNormalized != nil {
+                        Button("Clear") { appState.setInputPin(nil) }
+                            .controlSize(.small)
+                    }
+                    HelpTipButton(
+                        text: "In Setup Mode with Auto-Input selected, drag the purple crosshair inside QuestionFrame onto the answer box. Auto-Input then always clicks there; otherwise it finds the field via Accessibility."
                     )
                 }
 
@@ -2324,7 +2441,17 @@ private struct SettingsView: View {
 
     private var apiPoolTab: some View {
         Form {
-            Section("Waterfall Pool (Drag or Reorder · Max \(AppState.maxPoolSlots))") {
+            ConnectionsHubSections(
+                appState: appState,
+                isPro: licenseManager.canUseMultiProviderPool,
+                onPoolChanged: {
+                    coordinator.syncQuotaEngine()
+                    Task { await coordinator.refreshOpenRouterQuotas() }
+                },
+                onUpgrade: { licenseManager.openUpgradeCheckout() }
+            )
+
+            Section("Waterfall Order (Drag or Reorder · Max \(AppState.maxPoolSlots))") {
                 if licenseManager.canUseMultiProviderPool {
                     if appState.apiPool.isEmpty {
                         Text("No API waterfall slots configured yet.")
@@ -2466,7 +2593,7 @@ private struct SettingsView: View {
                     }
                 } else {
                     HStack {
-                        Label("Unlock 4-Slot Waterfall Pool with Pro", systemImage: "lock.fill")
+                        Label("Unlock the multi-provider waterfall with Pro", systemImage: "lock.fill")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -2480,7 +2607,7 @@ private struct SettingsView: View {
             }
 
             if licenseManager.canUseMultiProviderPool {
-                Section("Quick-Add Presets & New Slot") {
+                Section("Add a Single Slot Manually") {
                     if appState.apiPool.count < AppState.maxPoolSlots {
                         HStack(spacing: 6) {
                             Text("Presets:")

@@ -5,6 +5,7 @@ enum OverlayStyle {
     static let navBlue = Color(red: 0.22, green: 0.56, blue: 0.98)
     static let warningAmber = Color(red: 0.98, green: 0.68, blue: 0.12)
     static let errorRed = Color(red: 0.84, green: 0.18, blue: 0.20)
+    static let inputPinPurple = Color(red: 0.66, green: 0.36, blue: 0.98)
     static let maxAllowedHighlightArea: CGFloat = 0.70
 }
 
@@ -24,6 +25,9 @@ struct OverlayView: View {
             ZStack {
                 if appState.mode == .setup {
                     setupLayer
+                    if appState.assistanceMode == .autoInput || appState.assistanceMode == .autoPilot {
+                        InputPinOverlay(appState: appState, size: geometry.size)
+                    }
                 } else {
                     armedLayer(in: geometry.size)
                 }
@@ -193,6 +197,86 @@ struct OverlayView: View {
             width: clamped.width * size.width,
             height: clamped.height * size.height
         )
+    }
+}
+
+/// Draggable purple crosshair marking the exact text box Auto-Input should click and type into.
+/// Stored normalized (top-left origin) so it survives QuestionFrame moves/resizes. Double-click clears it.
+private struct InputPinOverlay: View {
+    @ObservedObject var appState: AppState
+    let size: CGSize
+    @State private var dragPoint: CGPoint?
+
+    private static let parkedPoint = CGPoint(x: 0.08, y: 0.90)
+
+    var body: some View {
+        let placed = appState.inputPinNormalized
+        let normalized = dragPoint ?? placed ?? Self.parkedPoint
+        let position = CGPoint(x: normalized.x * size.width, y: normalized.y * size.height)
+
+        ZStack {
+            InputPinReticle(isPlaced: placed != nil || dragPoint != nil)
+            Text(placed == nil && dragPoint == nil ? "Drag onto answer box" : "Input Pin")
+                .font(.caption2.weight(.semibold))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Color.black.opacity(0.78), in: Capsule())
+                .foregroundStyle(OverlayStyle.inputPinPurple)
+                .fixedSize()
+                .offset(y: -22)
+        }
+        .frame(width: 34, height: 34)
+        .contentShape(Rectangle())
+        .position(position)
+        .highPriorityGesture(
+            DragGesture(minimumDistance: 0, coordinateSpace: .named(InputPinOverlay.space))
+                .onChanged { value in
+                    guard size.width > 0, size.height > 0 else { return }
+                    dragPoint = CGPoint(
+                        x: min(max(value.location.x / size.width, 0), 1),
+                        y: min(max(value.location.y / size.height, 0), 1)
+                    )
+                }
+                .onEnded { _ in
+                    if let dragPoint {
+                        appState.setInputPin(dragPoint)
+                    }
+                    dragPoint = nil
+                }
+        )
+        .simultaneousGesture(
+            TapGesture(count: 2).onEnded {
+                appState.setInputPin(nil)
+            }
+        )
+        .help("Drag onto the answer text box. Double-click to clear and use automatic field detection.")
+        .frame(width: size.width, height: size.height)
+        .coordinateSpace(name: InputPinOverlay.space)
+    }
+
+    static let space = "InputPinSpace"
+}
+
+private struct InputPinReticle: View {
+    let isPlaced: Bool
+
+    var body: some View {
+        let tint = OverlayStyle.inputPinPurple
+        ZStack {
+            Circle()
+                .stroke(tint, style: StrokeStyle(lineWidth: 1.8, dash: isPlaced ? [] : [3, 2]))
+                .frame(width: 20, height: 20)
+                .background(tint.opacity(isPlaced ? 0.30 : 0.14), in: Circle())
+            Path { path in
+                path.move(to: CGPoint(x: 13, y: 1))
+                path.addLine(to: CGPoint(x: 13, y: 25))
+                path.move(to: CGPoint(x: 1, y: 13))
+                path.addLine(to: CGPoint(x: 25, y: 13))
+            }
+            .stroke(tint, lineWidth: 1.4)
+            .frame(width: 26, height: 26)
+        }
+        .shadow(color: .black.opacity(0.5), radius: 2, y: 1)
     }
 }
 

@@ -110,26 +110,30 @@ enum AccessibilityHelper {
         ) {
             move.post(tap: .cghidEventTap)
         }
-        try await Task.sleep(for: .milliseconds(18))
+        try await Task.sleep(for: .milliseconds(25))
         if let down = CGEvent(
             mouseEventSource: source,
             mouseType: .leftMouseDown,
             mouseCursorPosition: point,
             mouseButton: .left
         ) {
+            // Chromium/Electron drop clicks whose click state is 0.
+            down.setIntegerValueField(.mouseEventClickState, value: 1)
             down.post(tap: .cghidEventTap)
         }
-        try await Task.sleep(for: .milliseconds(16))
+        // A 45ms press reads as a deliberate click to web frameworks that debounce very short presses.
+        try await Task.sleep(for: .milliseconds(45))
         if let up = CGEvent(
             mouseEventSource: source,
             mouseType: .leftMouseUp,
             mouseCursorPosition: point,
             mouseButton: .left
         ) {
+            up.setIntegerValueField(.mouseEventClickState, value: 1)
             up.post(tap: .cghidEventTap)
         }
         // Allow WindowServer to process leftMouseUp at `point` before any cursor restore warps away.
-        try await Task.sleep(for: .milliseconds(20))
+        try await Task.sleep(for: .milliseconds(30))
     }
 
     static func postKeyCombo(virtualKey: CGKeyCode, flags: CGEventFlags = []) async throws {
@@ -151,14 +155,234 @@ enum AccessibilityHelper {
         guard !utf16.isEmpty else { return }
 
         if let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true) {
+            // Explicitly no modifiers: a held Cmd/Option must never turn typed text into shortcuts.
+            down.flags = []
             down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
             down.post(tap: .cghidEventTap)
         }
         try await Task.sleep(for: .milliseconds(8))
         if let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) {
+            up.flags = []
             up.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
             up.post(tap: .cghidEventTap)
         }
+    }
+
+    // MARK: - Own-Window Click-Through (v2.2.0)
+
+    /// Makes every OpticCue window ignore the mouse (HUD, NavFrame, overlay chrome, popovers) so a synthetic
+    /// click can never land on our own UI. Returns a closure that restores the previous state.
+    @MainActor
+    static func makeOwnWindowsClickThrough() -> () -> Void {
+        let saved: [(NSWindow, Bool)] = NSApp.windows
+            .filter { $0.isVisible }
+            .map { ($0, $0.ignoresMouseEvents) }
+        for (window, _) in saved {
+            window.ignoresMouseEvents = true
+        }
+        return {
+            for (window, previous) in saved {
+                window.ignoresMouseEvents = previous
+            }
+        }
+    }
+
+    // MARK: - Target App Activation (v2.2.0)
+
+    /// PID of the frontmost normal-layer window under a Quartz (top-left origin) point, skipping OpticCue's own panels.
+    static func windowOwnerPID(atQuartzPoint point: CGPoint) -> pid_t? {
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        guard let infos = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return nil
+        }
+        for info in infos {
+            guard let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid != ownPID,
+                  let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
+                  let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict),
+                  bounds.contains(point)
+            else {
+                continue
+            }
+            if let alpha = info[kCGWindowAlpha as String] as? Double, alpha <= 0.01 {
+                continue
+            }
+            return pid
+        }
+        return nil
+    }
+
+    /// Brings the app (and the specific window) under `point` to the front so the next synthetic
+    /// click is delivered to the page instead of being consumed as a focus-only click.
+    /// Returns true when the owner was already frontmost or became frontmost within the timeout.
+    @MainActor
+    @discardableResult
+    static func activateOwningApplication(atQuartzPoint point: CGPoint) async -> Bool {
+        guard let pid = windowOwnerPID(atQuartzPoint: point),
+              let app = NSRunningApplication(processIdentifier: pid)
+        else {
+            return false
+        }
+        enableWebAccessibility(pid: pid)
+
+        let alreadyFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+        if !alreadyFront {
+            NSApp.yieldActivation(to: app)
+            app.activate()
+        }
+        raiseWindow(atQuartzPoint: point, pid: pid)
+        if alreadyFront { return true }
+
+        for _ in 0..<12 {
+            try? await Task.sleep(for: .milliseconds(25))
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+                // Give the window server one frame to route key focus before the click lands.
+                try? await Task.sleep(for: .milliseconds(40))
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Chromium/Electron only build their web AX tree when an AT asks for it.
+    static func enableWebAccessibility(pid: pid_t) {
+        guard isTrusted() else { return }
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    }
+
+    private static func raiseWindow(atQuartzPoint point: CGPoint, pid: pid_t) {
+        guard isTrusted() else { return }
+        let appElement = AXUIElementCreateApplication(pid)
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(appElement, Float(point.x), Float(point.y), &hit) == .success,
+              let hit,
+              let window = copyElementAttribute(hit, attribute: kAXWindowAttribute as CFString)
+        else {
+            return
+        }
+        AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
+        AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+    }
+
+    /// Clicks after activating the owning app; use for any click that must trigger a page handler.
+    @MainActor
+    static func postActivatedLeftClick(at point: CGPoint) async throws {
+        await activateOwningApplication(atQuartzPoint: point)
+        try await postLeftClick(at: point)
+    }
+
+    /// Fallback for clicks a page ignores: performs AXPress on the pressable element under `point`
+    /// (button, link, radio, …) found by walking up to 6 ancestors. Returns true if an action was sent.
+    @discardableResult
+    static func pressAccessibilityElement(atQuartzPoint point: CGPoint) -> Bool {
+        guard isTrusted() else { return false }
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let root: AXUIElement
+        if let pid = windowOwnerPID(atQuartzPoint: point) {
+            root = AXUIElementCreateApplication(pid)
+        } else {
+            root = AXUIElementCreateSystemWide()
+        }
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &hit) == .success,
+              var element = hit
+        else {
+            return false
+        }
+        var pid: pid_t = 0
+        if AXUIElementGetPid(element, &pid) == .success, pid == ownPID {
+            return false
+        }
+
+        for _ in 0..<6 {
+            var actionsRef: CFArray?
+            if AXUIElementCopyActionNames(element, &actionsRef) == .success,
+               let actions = actionsRef as? [String],
+               actions.contains(kAXPressAction as String) {
+                return AXUIElementPerformAction(element, kAXPressAction as CFString) == .success
+            }
+            guard let parent = copyElementAttribute(element, attribute: kAXParentAttribute as CFString) else {
+                return false
+            }
+            element = parent
+        }
+        return false
+    }
+
+    // MARK: - Text Field Focus & Verification (v2.2.0)
+
+    /// Editable element under a Quartz point (or its nearest editable ancestor/descendant).
+    static func editableElement(atQuartzPoint point: CGPoint) -> AXUIElement? {
+        guard isTrusted() else { return nil }
+        let root: AXUIElement
+        if let pid = windowOwnerPID(atQuartzPoint: point) {
+            root = AXUIElementCreateApplication(pid)
+        } else {
+            root = AXUIElementCreateSystemWide()
+        }
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &hit) == .success,
+              var element = hit
+        else {
+            return nil
+        }
+        let probe = CGRect(x: point.x - 400, y: point.y - 300, width: 800, height: 600)
+        for _ in 0..<4 {
+            if editableElementRectIfMatch(element, inside: probe) != nil {
+                return element
+            }
+            guard let parent = copyElementAttribute(element, attribute: kAXParentAttribute as CFString) else {
+                break
+            }
+            element = parent
+        }
+        return nil
+    }
+
+    /// Asks the app to focus the element; harmless if the app ignores it (the click still focuses).
+    @discardableResult
+    static func focus(_ element: AXUIElement) -> Bool {
+        AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success
+    }
+
+    /// Current string value of the system-wide focused text element, if readable.
+    static func focusedElementValue() -> String? {
+        guard isTrusted() else { return nil }
+        let systemWide = AXUIElementCreateSystemWide()
+        guard let focused = copyElementAttribute(systemWide, attribute: kAXFocusedUIElementAttribute as CFString) else {
+            return nil
+        }
+        return copyStringAttribute(focused, attribute: kAXValueAttribute as CFString)
+    }
+
+    /// True when the focused element is a text input (so keystrokes will not land on the page body).
+    static func focusedElementIsEditable() -> Bool {
+        guard isTrusted() else { return false }
+        let systemWide = AXUIElementCreateSystemWide()
+        guard let focused = copyElementAttribute(systemWide, attribute: kAXFocusedUIElementAttribute as CFString),
+              let role = copyStringAttribute(focused, attribute: kAXRoleAttribute as CFString)
+        else {
+            return false
+        }
+        return [kAXTextFieldRole as String, kAXTextAreaRole as String, kAXComboBoxRole as String, "AXSearchField"]
+            .contains(role)
+            || copyBoolAttribute(focused, attribute: "AXEditable" as CFString) == true
+    }
+
+    /// True when the focused text element accepts multiple lines (AXTextArea).
+    static func focusedElementIsMultiline() -> Bool {
+        guard isTrusted() else { return false }
+        let systemWide = AXUIElementCreateSystemWide()
+        guard let focused = copyElementAttribute(systemWide, attribute: kAXFocusedUIElementAttribute as CFString),
+              let role = copyStringAttribute(focused, attribute: kAXRoleAttribute as CFString)
+        else {
+            return false
+        }
+        return role == kAXTextAreaRole as String
     }
 
     // MARK: - AXUIElement Editable Field Lookup

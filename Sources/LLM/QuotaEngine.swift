@@ -128,8 +128,15 @@ final class QuotaEngine: ObservableObject {
     @Published private(set) var entriesBySlotID: [UUID: SlotQuotaState] = [:]
     @Published private(set) var liveFailoverStatus: String?
 
-    init() {
-        loadLedger()
+    /// When false the ledger lives only in memory (used by unit tests so they never touch
+    /// the real `usage_ledger.json`).
+    private let persistsLedger: Bool
+
+    init(persistsLedger: Bool = true) {
+        self.persistsLedger = persistsLedger
+        if persistsLedger {
+            loadLedger()
+        }
         refreshExpiredResets()
     }
 
@@ -172,6 +179,9 @@ final class QuotaEngine: ObservableObject {
                 existing.openRouterUsageDailyUSD = nil
                 existing.openRouterLimitReset = nil
                 existing.isDailyQuotaExhausted = false
+                // A new key is a new quota bucket: the old key's daily usage (pinned to the cap on a
+                // daily lockout) must not keep the slot blocked until tomorrow.
+                existing.requestsUsed = 0
                 existing.cooldownUntil = nil
                 existing.cooldownReason = nil
                 changed = true
@@ -197,7 +207,16 @@ final class QuotaEngine: ObservableObject {
                 changed = true
             }
             if existing.modelName != slot.modelName {
+                // Gemini/Groq quotas are tracked per model: a cooldown or daily-RPD lockout
+                // earned by the old model must not block the newly saved one.
                 existing.modelName = slot.modelName
+                existing.serverRemainingRequests = nil
+                existing.serverLimitRequests = nil
+                existing.serverRemainingTokens = nil
+                existing.isDailyQuotaExhausted = false
+                existing.requestsUsed = 0
+                existing.cooldownUntil = nil
+                existing.cooldownReason = nil
                 changed = true
             }
             if existing.dailyRequestCap != slot.dailyRequestCap {
@@ -427,6 +446,29 @@ final class QuotaEngine: ObservableObject {
         entriesBySlotID[slot.id] = entry
         saveLedger()
         return cooldownDuration
+    }
+
+    /// Clears every local cooldown and daily-exhaustion lock so the next request retries all slots.
+    /// Usage counters are kept; only the lockouts are lifted.
+    func resetAllCooldowns(now: Date = Date()) {
+        var changed = false
+        for (slotID, var entry) in entriesBySlotID
+        where entry.cooldownUntil != nil || entry.isDailyQuotaExhausted || entry.cooldownReason != nil {
+            entry.cooldownUntil = nil
+            entry.cooldownReason = nil
+            entry.isDailyQuotaExhausted = false
+            if let cap = entry.dailyRequestCap, entry.requestsUsed >= cap {
+                entry.requestsUsed = max(0, cap - 1)
+            }
+            entry.serverRemainingRequests = nil
+            entry.lastUpdatedAt = now
+            entriesBySlotID[slotID] = entry
+            changed = true
+        }
+        if changed {
+            saveLedger()
+        }
+        setLiveFailoverStatus(nil)
     }
 
     func setLiveFailoverStatus(_ message: String?) {
@@ -944,6 +986,7 @@ final class QuotaEngine: ObservableObject {
     }
 
     private func saveLedger() {
+        guard persistsLedger else { return }
         let entries = entriesBySlotID.values.sorted { $0.id.uuidString < $1.id.uuidString }
         let file = UsageLedgerFile(version: Self.ledgerVersion, entries: entries)
         try? Self.saveLedgerFile(file)
