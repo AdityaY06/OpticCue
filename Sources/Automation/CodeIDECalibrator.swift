@@ -169,6 +169,8 @@ enum ButtonSafetyGuard {
         "finish session", "end session", "end exam", "end test", "finish", "exit", "reset",
         "sign out", "log out", "clear", "leave", "quit"
     ]
+    /// Blocked when they sit in the top navigation bar (session controls, not per-exercise actions).
+    nonisolated static let topBarBlocked: [String] = ["end", "back", "finish", "exit", "reset", "sign out", "clear", "submit test", "submit all"]
     /// Repeatable per-question actions, allowed only with Auto-Run & Self-Heal on.
     nonisolated static let repeatable: Set<String> = [
         "run", "run code", "run tests", "submit", "submit code", "submit solution",
@@ -189,6 +191,12 @@ enum ButtonSafetyGuard {
         guard !key.isEmpty else { return .allowed }
         for keyword in hardBlocked where containsWord(keyword, in: key) {
             return .blocked(keyword)
+        }
+        // Session-level buttons in the top navigation bar are never clicked.
+        if buttonTopY <= CodeIDECalibrator.topBarFraction {
+            for keyword in topBarBlocked where containsWord(keyword, in: key) {
+                return .blocked("\(keyword) (top bar)")
+            }
         }
         if repeatable.contains(key) {
             guard allowRepeatable else { return .blocked(key) }

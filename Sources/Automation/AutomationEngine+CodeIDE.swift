@@ -19,6 +19,10 @@ extension AutomationEngine {
         /// Checks still failing when the run paused, for the Copilot drawer.
         var remainingFailures: [String] = []
         var percent: Int?
+        /// Score after each submission ("9/23", "23/23").
+        var scoreProgression: [String] = []
+        /// Failing checks that later passed after a repair.
+        var fixesApplied: [String] = []
     }
 
     struct CodingRunContext {
@@ -32,7 +36,7 @@ extension AutomationEngine {
     }
 
     nonisolated static let descriptionTabSettle: Duration = .milliseconds(250)
-    nonisolated static let tabSwitchSettle: Duration = .milliseconds(300)
+    nonisolated static let tabSwitchSettle: Duration = .milliseconds(250)
     nonisolated static let dsaRunTimeout: Duration = .seconds(6)
     nonisolated static let dsaSubmitTimeout: Duration = .seconds(8)
     nonisolated static let webSubmitTimeout: Duration = .seconds(8)
@@ -46,7 +50,7 @@ extension AutomationEngine {
         let quartzRect: CGRect
 
         func quartzPoint(_ framePoint: CGPoint) -> CGPoint {
-            CGPoint(x: quartzRect.minX + framePoint.x, y: quartzRect.minY + framePoint.y)
+            CoordinateMapper.quartzPoint(framePoint: framePoint, inQuartzFrame: quartzRect)
         }
 
         func quartzCenter(of line: ScreenLine) -> CGPoint {
@@ -114,12 +118,14 @@ extension AutomationEngine {
         let tabNames = screen.classification.fileTabs.map(\.text)
         var starterFiles: [CodeFile] = []
         if task == .webDevIDE, !screen.classification.fileTabs.isEmpty {
+            var shown = CodeIDECalibrator.visibleEditorCode(from: screen.lines, classification: screen.classification)
             for tab in screen.classification.fileTabs {
-                try await guardedClick(screen.quartzCenter(of: tab), label: tab, frame: screen, allowRepeatable: false)
-                try await Task.sleep(for: Self.tabSwitchSettle)
+                shown = try await switchToTab(tab, filename: tab.text, previousBuffer: shown, screen: screen, context: context)
                 let code = try await copyEditorContents(screen: screen)
                 starterFiles.append(CodeFile(filename: tab.text, code: code ?? ""))
             }
+            let summary = starterFiles.map { "\($0.filename) \($0.code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "empty" : "\($0.code.count) chars")" }
+            CopilotEngine.shared.think("Read tabs: " + summary.joined(separator: ", "))
         } else {
             let code = try await copyEditorContents(screen: screen)
                 ?? CodeIDECalibrator.visibleEditorCode(from: screen.lines, classification: screen.classification)
@@ -146,7 +152,8 @@ extension AutomationEngine {
         CopilotEngine.shared.preferStrongModelOnce = false
 
         // The strongest healthy coding models write and repair the code.
-        let codingSlots = appState.smartTaskRouting ? TaskModelRouter.route(context.slots, tier: .coding) : context.slots
+        // Multi-file and DSA work always goes to the strongest healthy coding / reasoning models first.
+        let codingSlots = TaskModelRouter.route(context.slots, tier: .coding)
         let copilot = CopilotEngine.shared
         copilot.think("Read the problem (\(description.count) characters) and \(starterFiles.count) file\(starterFiles.count == 1 ? "" : "s")")
 
@@ -169,7 +176,7 @@ extension AutomationEngine {
 
         // 6. Write it into the editor(s).
         appState.automationProgressText = "\(label) · Entering code..."
-        try await inject(solution.files, task: task, tabNames: tabNames, screen: screen)
+        try await inject(solution.files, task: task, tabNames: tabNames, screen: screen, context: context)
 
         copilot.think("Wrote \(solution.files.map(\.filename).joined(separator: ", "))")
         copilot.lastCode = solution.files
@@ -187,6 +194,9 @@ extension AutomationEngine {
         var best: ResultEvaluator.Evaluation?
         var signatures: [String] = []
         var repairs = 0
+        var progression: [String] = []
+        var everFailing: [String] = []
+        defer { appState.selfHealBadge = nil }
         let maxRepairs = max(0, min(6, appState.maxSelfHealRetries))
         while true {
             try checkPauseAndMouseMove()
@@ -199,6 +209,9 @@ extension AutomationEngine {
             let evaluation = attempt.evaluation
             if best == nil || (evaluation.percent ?? -1) > (best?.percent ?? -1) { best = evaluation }
             let failures = attempt.failures
+            progression.append(ResultEvaluator.scoreLabel(evaluation))
+            for failure in failures where !everFailing.contains(failure) { everFailing.append(failure) }
+            let fixed = everFailing.filter { old in !failures.contains(old) }
             let checks = evaluation.report.totalCount ?? evaluation.report.maxScore
             copilot.think("Reading \(checks.map { "\($0) checks" } ?? "results")... \(evaluation.isPerfect ? "all passed" : "\(failures.count) failing") → \(evaluation.percent.map { "\($0)%" } ?? evaluation.report.summary)")
 
@@ -208,19 +221,28 @@ extension AutomationEngine {
             case .advance:
                 let suffix = repairs > 0 ? " after \(repairs) fix\(repairs == 1 ? "" : "es")" : ""
                 copilot.think("\(evaluation.report.summary) (100%)\(suffix) — moving on")
+                appState.passPulse = true
+                Task { @MainActor [weak appState] in
+                    try? await Task.sleep(for: .seconds(1.6))
+                    appState?.passPulse = false
+                }
                 return CodingOutcome(summary: "Passed \(evaluation.report.summary) (100%)\(suffix)", passed: true, skipped: false, solution: solution,
-                                     bestFraction: 1, repairs: repairs, gateApplies: true, percent: 100)
+                                     bestFraction: 1, repairs: repairs, gateApplies: true, percent: 100,
+                                     scoreProgression: progression, fixesApplied: fixed)
             case .waitForResult:
                 return CodingOutcome(summary: "Result unclear", passed: nil, skipped: false, solution: solution, bestFraction: best?.report.fraction,
                                      repairs: repairs, gateApplies: true, pauseReason: "Submitted, but no score appeared within 8 s",
-                                     remainingFailures: failures, percent: best?.percent)
+                                     remainingFailures: failures, percent: best?.percent,
+                                     scoreProgression: progression, fixesApplied: fixed)
             case .pause(let reason):
                 copilot.think("Paused: \(reason)")
                 return CodingOutcome(summary: "Not 100% — \(reason)", passed: false, skipped: false, solution: solution,
                                      bestFraction: best?.report.fraction, repairs: repairs, gateApplies: true,
-                                     pauseReason: "Paused: \(reason)", remainingFailures: failures, percent: evaluation.percent)
+                                     pauseReason: "Paused: \(reason)", remainingFailures: failures, percent: evaluation.percent,
+                                     scoreProgression: progression, fixesApplied: fixed)
             case .repair(let attemptNumber):
                 repairs = attemptNumber
+                appState.selfHealBadge = "fix \(repairs)/\(maxRepairs)"
                 appState.automationProgressText = "\(label) · Self-healing (\(repairs)/\(maxRepairs))..."
                 appState.statusMessage = "\(label): \(failures.count) failing check\(failures.count == 1 ? "" : "s") — repairing..."
                 DiagnosticLog.shared.record("\(label): self-heal \(repairs) — \(failures.prefix(6).joined(separator: " | ").prefix(400))")
@@ -244,7 +266,7 @@ extension AutomationEngine {
                 copilot.lastCode = solution.files
                 copilot.think("Patching \(changed.isEmpty ? "code" : changed.map(\.filename).joined(separator: ", "))... re-submitting")
                 let current = try await snapshot(context)
-                try await inject(changed.isEmpty ? solution.files : changed, task: task, tabNames: tabNames, screen: current)
+                try await inject(changed.isEmpty ? solution.files : changed, task: task, tabNames: tabNames, screen: current, context: context)
             }
         }
     }
@@ -294,7 +316,7 @@ extension AutomationEngine {
         let screen = try await snapshot(context)
         let task: ScreenTask = screen.classification.task.isCoding ? screen.classification.task
             : (screen.classification.fileTabs.isEmpty ? .dsaCodeIDE : .webDevIDE)
-        try await inject(files, task: task, tabNames: screen.classification.fileTabs.map(\.text), screen: screen)
+        try await inject(files, task: task, tabNames: screen.classification.fileTabs.map(\.text), screen: screen, context: context)
     }
 
     /// Copilot "Apply & Re-Submit": apply, submit, read the full results, report the score.
@@ -342,7 +364,9 @@ extension AutomationEngine {
                 return (self.resultText(frame), frame.hash)
             }
         })
-        let failures = ResultEvaluator.aggregateFailures(pages: pages + [fallbackText])
+        // Console / Output pane errors (uncaught exceptions, tracebacks) belong in the repair too.
+        let console = ResultEvaluator.consoleErrors(in: screen.lines.map(\.text).joined(separator: "\n"))
+        let failures = ResultEvaluator.aggregateFailures(pages: pages + [fallbackText]) + console
         CopilotEngine.shared.lastFailures = failures
         return failures
     }
@@ -398,7 +422,7 @@ extension AutomationEngine {
     }
 
     /// Replaces each file's editor contents: Cmd+A → Backspace → clipboard-preserving Cmd+V (never typed).
-    func inject(_ files: [CodeFile], task: ScreenTask, tabNames: [String], screen: ScreenSnapshot) async throws {
+    func inject(_ files: [CodeFile], task: ScreenTask, tabNames: [String], screen: ScreenSnapshot, context: CodingRunContext) async throws {
         guard CodeIDECalibrator.editorFocusPoint(for: screen.classification, frameSize: screen.quartzRect.size) != nil else {
             throw CodingWorkflowError("Could not locate the code editor inside the QuestionFrame")
         }
@@ -417,11 +441,19 @@ extension AutomationEngine {
         }
         guard !targets.isEmpty else { throw CodingWorkflowError("The answer had no file matching the editor tabs") }
 
+        var shown = CodeIDECalibrator.visibleEditorCode(from: screen.lines, classification: screen.classification)
         for target in targets {
             try checkPauseAndMouseMove()
             if let tab = target.tab {
-                try await guardedClick(screen.quartzCenter(of: tab), label: tab, frame: screen, allowRepeatable: false)
-                try await Task.sleep(for: Self.tabSwitchSettle)
+                shown = try await switchToTab(tab, filename: target.file.filename, previousBuffer: shown, screen: screen, context: context)
+                // Cross-language guard: never paste CSS over `<!DOCTYPE html>` (or the reverse) after a missed switch.
+                if EditorBufferGuard.wouldPasteIntoWrongBuffer(filename: target.file.filename, bufferText: shown) {
+                    DiagnosticLog.shared.record("Code: editor still shows another language before pasting \(target.file.filename) — clicking the tab again")
+                    shown = try await switchToTab(tab, filename: target.file.filename, previousBuffer: "", screen: screen, context: context, forceActivate: true)
+                    if EditorBufferGuard.wouldPasteIntoWrongBuffer(filename: target.file.filename, bufferText: shown) {
+                        throw CodingWorkflowError("The editor did not switch to \(target.file.filename) — not pasting into the wrong file")
+                    }
+                }
             }
             try await focusEditorSafely(screen: screen)
             try await withSyntheticPointerWindow {
@@ -429,6 +461,35 @@ extension AutomationEngine {
                 try await self.pastePreservingClipboard(target.file.code)
             }
         }
+    }
+
+    /// Clicks a file tab, waits 250 ms and checks the editor actually switched (its text changed or matches
+    /// the file's language). If not, re-activates the window and clicks the tab center once more.
+    /// Returns the editor text now visible.
+    func switchToTab(
+        _ tab: ScreenLine,
+        filename: String,
+        previousBuffer: String,
+        screen: ScreenSnapshot,
+        context: CodingRunContext,
+        forceActivate: Bool = false
+    ) async throws -> String {
+        try await guardedClick(screen.quartzCenter(of: tab), label: tab, frame: screen, allowRepeatable: false)
+        try await Task.sleep(for: Self.tabSwitchSettle)
+        var after = try await snapshot(context)
+        var text = CodeIDECalibrator.visibleEditorCode(from: after.lines, classification: after.classification)
+        let switched = EditorBufferGuard.tabSwitched(beforeText: previousBuffer, afterText: text, activeTabAfter: nil, target: filename)
+            && !EditorBufferGuard.wouldPasteIntoWrongBuffer(filename: filename, bufferText: text)
+        if !switched || forceActivate {
+            try await withSyntheticPointerWindow {
+                AccessibilityHelper.releaseAllModifiers()
+                try await AccessibilityHelper.postActivatedLeftClick(at: screen.quartzCenter(of: tab))
+            }
+            try await Task.sleep(for: Self.tabSwitchSettle)
+            after = try await snapshot(context)
+            text = CodeIDECalibrator.visibleEditorCode(from: after.lines, classification: after.classification)
+        }
+        return text
     }
 
     /// Click a neutral editor spot → Esc ×2 → confirm by OCR that no References / Peek widget is open.

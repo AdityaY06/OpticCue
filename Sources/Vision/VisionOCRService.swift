@@ -47,6 +47,8 @@ enum VisionOCRService {
         }
 
         return try await Task.detached(priority: .userInitiated) {
+            // Accurate passes adapt to dark themes and small text; normalized coordinates stay the same.
+            let image = recognitionLevel == .accurate ? OCRPreprocessor.prepared(image) : image
             let request = VNRecognizeTextRequest()
             request.recognitionLevel = recognitionLevel
             request.usesLanguageCorrection = usesLanguageCorrection

@@ -185,9 +185,13 @@ struct CopilotDrawerView: View {
                 case .option:
                     Button { copilot.applyProposal() } label: { Label("Select Option", systemImage: "hand.tap") }
                         .buttonStyle(OCPrimaryButtonStyle(tint: OC.indigo, height: 26))
-                case .code:
+                case .code(let files, _):
                     Button { copilot.applyProposal() } label: { Label("Apply to Editor", systemImage: "square.and.pencil") }
                         .buttonStyle(OCPrimaryButtonStyle(tint: OC.indigo, height: 26))
+                    Button { copilot.applyAndResubmit(files) } label: { Label("Re-Submit", systemImage: "paperplane") }
+                        .controlSize(.small)
+                    Button { copilot.copyPatch(proposal) } label: { Label("Copy Patch", systemImage: "doc.on.doc") }
+                        .controlSize(.small)
                     if !copilot.lastFailures.isEmpty, let card = copilot.cards.first {
                         Button { copilot.perform(.applyAndResubmit, on: card) } label: {
                             Label("Fix Failing Checks", systemImage: "wrench.adjustable")
@@ -263,8 +267,20 @@ struct CopilotDrawerView: View {
                     .foregroundStyle(OC.violet)
             }
             if let files = message.suggestedFix {
-                Button { copilot.applySuggestedFix(files) } label: {
-                    Label("Apply Suggested Fix (\(files.map(\.filename).joined(separator: ", ")))", systemImage: "square.and.pencil")
+                HStack(spacing: 6) {
+                    Button { copilot.applySuggestedFix(files) } label: {
+                        Label("Apply to Editor (\(files.map(\.filename).joined(separator: ", ")))", systemImage: "square.and.pencil")
+                    }
+                    Button { copilot.applyAndResubmit(files) } label: {
+                        Label("Re-Submit", systemImage: "paperplane")
+                    }
+                    Button {
+                        let pasteboard = NSPasteboard.general
+                        pasteboard.clearContents()
+                        pasteboard.setString(CopilotEngine.patchText(files: files, diffs: [:]), forType: .string)
+                    } label: {
+                        Label("Copy Patch", systemImage: "doc.on.doc")
+                    }
                 }
                 .controlSize(.small)
             }

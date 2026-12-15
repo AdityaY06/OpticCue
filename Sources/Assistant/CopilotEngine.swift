@@ -106,12 +106,14 @@ struct CopilotContext: Sendable, Equatable {
         } else {
             question = OptionRowGrounding.stemLines(in: lines).map(\.text).joined(separator: "\n")
         }
+        let console = ResultEvaluator.consoleErrors(in: ordered.map(\.text).joined(separator: "\n"))
+        let allFailures = failures + console.filter { !failures.contains($0) }
         return CopilotContext(
             task: classification.task,
             question: question.isEmpty ? ordered.map(\.text).prefix(30).joined(separator: "\n") : question,
             options: rows.map { ($0.label.map { "\($0). " } ?? "") + $0.text },
             screenText: ordered.map(\.text).joined(separator: "\n"),
-            failures: failures,
+            failures: allFailures,
             code: code,
             notesBlock: notes?.block,
             notesLabels: notes?.labels ?? []
@@ -596,6 +598,48 @@ final class CopilotEngine: ObservableObject {
                 self.proposal = nil
             } catch {
                 messages.append(CopilotMessage(role: .assistant, text: "Couldn't apply: \(error.localizedDescription)"))
+            }
+        }
+    }
+
+    // MARK: Patch helpers
+
+    /// Unified-style patch text for the proposal's files (for "Copy Patch").
+    nonisolated static func patchText(files: [CodeFile], diffs: [String: [LineDiff.Line]]) -> String {
+        files.map { file in
+            let lines = (diffs[file.filename] ?? LineDiff.diff(old: "", new: file.code)).map { line -> String in
+                switch line {
+                case .same(let text): return " " + text
+                case .added(let text): return "+" + text
+                case .removed(let text): return "-" + text
+                }
+            }
+            return (["--- a/\(file.filename)", "+++ b/\(file.filename)"] + lines).joined(separator: "\n")
+        }.joined(separator: "\n")
+    }
+
+    func copyPatch(_ proposal: ReviewProposal) {
+        guard case .code(let files, let diffs) = proposal.kind else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(Self.patchText(files: files, diffs: diffs), forType: .string)
+        think("Copied the patch for \(files.map(\.filename).joined(separator: ", "))")
+    }
+
+    /// Applies code (a proposal or a chat suggestion), submits, and reports the new score.
+    func applyAndResubmit(_ files: [CodeFile]) {
+        guard let actions, !isThinking else { return }
+        isThinking = true
+        Task {
+            defer { isThinking = false }
+            do {
+                let result = try await actions.resubmitWithFix(files)
+                lastCode = files
+                proposal = nil
+                think(result)
+                messages.append(CopilotMessage(role: .assistant, text: result))
+            } catch {
+                messages.append(CopilotMessage(role: .assistant, text: "Re-submit failed: \(error.localizedDescription)"))
             }
         }
     }

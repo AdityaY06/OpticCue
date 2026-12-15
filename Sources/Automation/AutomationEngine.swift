@@ -205,7 +205,7 @@ final class AutomationEngine: ObservableObject {
     nonisolated static let pageTurnRetryTimeout: Duration = .milliseconds(1500)
     nonisolated static let pageTurnSettleDelay: Duration = .milliseconds(150)
     nonisolated static let pageSettlePollInterval: Duration = .milliseconds(200)
-    nonisolated static let pageSettleMaxTimeout: Duration = .milliseconds(3000)
+    nonisolated static let pageSettleMaxTimeout: Duration = .milliseconds(4000)
     nonisolated static let pageSettleMinChars: Int = 15
     nonisolated static let pageTurnJaccardThreshold: Double = 0.78
     nonisolated static let pageTurnHammingThreshold: Int = 6
@@ -369,6 +369,8 @@ final class AutomationEngine: ObservableObject {
                 + " (total=\(stateMachine.totalQuestions.map(String.init) ?? "auto"), maxSteps=\(maxSteps.map(String.init) ?? "all"))"
         )
 
+        var circuitBreaker = RunCircuitBreaker()
+
         while !Task.isCancelled {
             do {
                 try checkPauseAndMouseMove()
@@ -402,6 +404,10 @@ final class AutomationEngine: ObservableObject {
                 appState.lowConfidenceFlashActive = false
                 appState.statusMessage = "\(progressLabel): Capturing QuestionFrame..."
 
+                // Never read a page that is still loading (first step, or after a resume).
+                if stepsExecutedThisRun == 0 {
+                    _ = try await waitForPageSettle(liveFrameBuffer: liveFrameBuffer, captureTargetProvider: captureTargetProvider)
+                }
                 var captured = try await captureLatest(liveFrameBuffer: liveFrameBuffer, target: target)
                 try Task.checkCancellation()
                 try checkPauseAndMouseMove()
@@ -409,6 +415,11 @@ final class AutomationEngine: ObservableObject {
                 // Duplicate / Stuck Loop Breaker: check normalized OCR hash before calling AI API.
                 let preSolveText = await recognizePlainText(in: captured.cgImage)
                 let preSolveNormalized = AnswerCache.normalizeOCRText(preSolveText)
+                if let trip = circuitBreaker.recordScreen(QuestionFingerprint.hash(preSolveNormalized)) {
+                    pauseForLoopBreaker(reason: "Paused: \(trip.reason)", appState: appState)
+                    DiagnosticLog.shared.record("Circuit breaker: \(trip.reason)")
+                    return
+                }
                 if stateMachine.isConsecutiveDuplicate(normalizedText: preSolveNormalized) {
                     DiagnosticLog.shared.record("\(progressLabel): Duplicate question detected — attempting fallback advance")
                     // The page is still on the question we just answered. Aim at the one right after the number
@@ -485,8 +496,13 @@ final class AutomationEngine: ObservableObject {
                 var solvedNormalized = preSolveNormalized
                 var handledOutsideRouter = false
 
-                if assistanceMode == .autoPilot && classification.task.isCoding {
+                if WorkflowEscalation.shouldEscalate(mode: assistanceMode, task: classification.task) {
                     handledOutsideRouter = true
+                    // Auto-Input on a code workspace runs the full multi-file / DSA workflow, never a single paste.
+                    appState.activeTaskLabel = WorkflowEscalation.pipelineLabel(mode: assistanceMode, task: classification.task)
+                    if assistanceMode != .autoPilot {
+                        CopilotEngine.shared.think("\(WorkflowEscalation.pipelineLabel(mode: assistanceMode, task: classification.task)) — using the full code workflow")
+                    }
                     appState.lastCapture = captured
                     let snapshot = ScreenSnapshot(
                         capture: captured,
@@ -530,7 +546,10 @@ final class AutomationEngine: ObservableObject {
                             providerName: outcome.solution?.providerName ?? "—",
                             modelName: outcome.solution?.modelName ?? "—",
                             latencyMs: outcome.solution?.latencyMs ?? 0,
-                            citations: outcome.solution?.citations ?? []
+                            citations: outcome.solution?.citations ?? [],
+                            scoreProgression: outcome.scoreProgression,
+                            fixesApplied: outcome.fixesApplied,
+                            solutionExcerpt: outcome.solution?.files.map { "// \($0.filename)\n\($0.code)" }.joined(separator: "\n\n") ?? ""
                         )
                     )
                     DiagnosticLog.shared.record("\(progressLabel): \(classification.task.rawValue) → \(outcome.summary)")
@@ -899,6 +918,8 @@ final class AutomationEngine: ObservableObject {
                     captureTargetProvider: captureTargetProvider
                 )
 
+                circuitBreaker.recordSuccess()
+
                 if let maxSteps, stepsExecutedThisRun >= maxSteps {
                     let msg = "Step complete — ready for Q\(stateMachine.currentQuestionIndex)"
                     stateMachine.pauseSession(reason: msg)
@@ -933,6 +954,15 @@ final class AutomationEngine: ObservableObject {
             } catch AutomationAbort.cancelled, is CancellationError {
                 return
             } catch {
+                // Transient failures (network, a slow model, an editor popup) get up to 3 tries in a row.
+                if circuitBreaker.recordFailure() == nil, !Task.isCancelled {
+                    let attempt = circuitBreaker.consecutiveFailures
+                    appState.statusMessage = "Retrying after an error (\(attempt)/\(RunCircuitBreaker.limit)): \(error.localizedDescription)"
+                    CopilotEngine.shared.think("Error: \(error.localizedDescription) — retrying (\(attempt)/\(RunCircuitBreaker.limit))")
+                    DiagnosticLog.shared.record("Auto Error (retrying \(attempt)/\(RunCircuitBreaker.limit)): \(error.localizedDescription)")
+                    try? await Task.sleep(for: .seconds(Double(attempt)))
+                    continue
+                }
                 stateMachine.pauseSession(reason: "Paused: \(error.localizedDescription)")
                 appState.isAutomationPaused = true
                 appState.pausedReason = "Paused: \(error.localizedDescription)"
@@ -1443,8 +1473,11 @@ final class AutomationEngine: ObservableObject {
             let captured = try await captureLatest(liveFrameBuffer: liveFrameBuffer, target: target)
             let plainText = await recognizePlainText(in: captured.cgImage)
             let cleanCount = plainText.trimmingCharacters(in: .whitespacesAndNewlines).count
+            // A spinner / skeleton / lone "Loading…" never counts as settled.
+            let settleLines = plainText.components(separatedBy: .newlines).map { ScreenLine(text: $0, rect: .zero) }
+            let unsettled = ScreenSettleGuard.looksUnsettled(settleLines)
 
-            if cleanCount >= Self.pageSettleMinChars {
+            if cleanCount >= Self.pageSettleMinChars && !unsettled {
                 if let prev = previousStableText {
                     let sim = Self.ocrJaccardSimilarity(between: prev, and: plainText)
                     if sim >= 0.90 {

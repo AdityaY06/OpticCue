@@ -230,6 +230,12 @@ final class AppState: ObservableObject {
         let modelName: String
         let latencyMs: Int
         let citations: [String]
+        /// Scores after each submission, e.g. ["9/23", "23/23"].
+        var scoreProgression: [String] = []
+        /// Failing checks that a repair fixed.
+        var fixesApplied: [String] = []
+        /// Final code (or answer text) for the study notes.
+        var solutionExcerpt: String = ""
 
         init(
             id: UUID = UUID(),
@@ -242,7 +248,10 @@ final class AppState: ObservableObject {
             providerName: String,
             modelName: String,
             latencyMs: Int,
-            citations: [String] = []
+            citations: [String] = [],
+            scoreProgression: [String] = [],
+            fixesApplied: [String] = [],
+            solutionExcerpt: String = ""
         ) {
             self.id = id
             self.timestamp = timestamp
@@ -255,6 +264,9 @@ final class AppState: ObservableObject {
             self.modelName = modelName
             self.latencyMs = latencyMs
             self.citations = citations
+            self.scoreProgression = scoreProgression
+            self.fixesApplied = fixesApplied
+            self.solutionExcerpt = solutionExcerpt
         }
     }
 
@@ -536,6 +548,12 @@ final class AppState: ObservableObject {
     /// Skip questions that already show a passing / saved state instead of re-solving them.
     /// Latest AutoPilot agent step ("5 failed → Patching styles.css"), shown in the run HUD.
     @Published var agentThought: String?
+    /// Brief green check in the HUD when an exercise reaches 100%.
+    @Published var passPulse = false
+    /// Amber "fix 1/4" badge in the HUD while self-healing.
+    @Published var selfHealBadge: String?
+    /// Setup problems found by the pre-flight check, shown with a fix button in the popover.
+    @Published var preflightIssues: [PreflightCheck.Issue] = []
 
     @AppStorage(DefaultsKey.skipCompletedQuestions) var skipCompletedQuestions: Bool = false {
         willSet { objectWillChange.send() }
@@ -1348,6 +1366,11 @@ final class AppState: ObservableObject {
         sessionLog.removeAll()
     }
 
+    /// Review sheet with every item's answer / code, score progression, fixes and explanations.
+    func studyNotesMarkdown() -> String {
+        StudyNotesExporter.markdown(entries: Array(sessionLog.reversed()), freeModelsOnly: freeModelsOnly)
+    }
+
     func sessionLogAsMarkdown() -> String {
         guard !sessionLog.isEmpty else {
             return "# OpticCue Session Log\n\n_No questions recorded in this session._\n"
@@ -1356,8 +1379,8 @@ final class AppState: ObservableObject {
         var lines = [
             "# OpticCue Session Log",
             "",
-            "| # | Question | Answer | Confidence | Reasoning | Sources | Model | Latency |",
-            "|---|---|---|---|---|---|---|---|"
+            "| # | Question | Answer | Score | Confidence | Reasoning | Sources | Model | Latency |",
+            "|---|---|---|---|---|---|---|---|---|"
         ]
         for (idx, item) in ordered.enumerated() {
             let qLabel = item.questionNumber.map { "Q\($0)" } ?? "#\(idx + 1)"
@@ -1368,7 +1391,8 @@ final class AppState: ObservableObject {
             let model = escapeMarkdownCell("\(item.providerName) / \(item.modelName)")
             let lat = "\(item.latencyMs)ms"
             let sources = escapeMarkdownCell(item.citations.isEmpty ? "—" : item.citations.joined(separator: "; "))
-            lines.append("| \(qLabel) | \(qSafe) | \(aSafe) | \(conf) | \(rSafe) | \(sources) | \(model) | \(lat) |")
+            let score = escapeMarkdownCell(item.scoreProgression.isEmpty ? "—" : StudyNotesExporter.progressionSummary(item.scoreProgression))
+            lines.append("| \(qLabel) | \(qSafe) | \(aSafe) | \(score) | \(conf) | \(rSafe) | \(sources) | \(model) | \(lat) |")
         }
         return lines.joined(separator: "\n") + "\n"
     }

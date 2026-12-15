@@ -107,6 +107,7 @@ final class AppCoordinator: ObservableObject {
     private var hasStarted = false
     private var permissionWatchTask: Task<Void, Never>?
     private var copilotPanel: CopilotPanel?
+    private var isPreflighting = false
     private var copilotObserver: NSObjectProtocol?
     /// macOS applies a new Screen Recording grant only after OpticCue is reopened.
     @Published var screenRecordingNeedsRelaunch = false
@@ -529,6 +530,109 @@ final class AppCoordinator: ObservableObject {
         }
     }
 
+    // MARK: - Pre-flight, profiles, study notes
+
+    /// Sub-second readiness check: permissions, a usable model, readable QuestionFrame, expected task.
+    func runPreflight(mode: AppState.AssistanceMode, target: ScreenCaptureService.CaptureTarget) async -> [PreflightCheck.Issue] {
+        let slots = activeQuotaSlots().filter { $0.isEnabled }
+        let usable = slots.filter { ModelHealthStore.shared.isUsable($0) }.count
+            + (appState.hybridMode.usesLocal && appState.localSlotCandidate != nil ? 1 : 0)
+        var lines: [ScreenLine]?
+        if let capture = try? await ScreenCaptureService.capture(target),
+           let ocr = try? await VisionOCRService.recognizeLines(in: capture.cgImage, recognitionLevel: .fast, usesLanguageCorrection: false) {
+            lines = ocr.map(ScreenLine.init)
+        }
+        return PreflightCheck.evaluate(
+            hasScreenRecording: appState.refreshScreenRecordingPermission(),
+            hasAccessibility: appState.refreshAccessibilityPermission(),
+            usableModelCount: usable,
+            frameLines: lines,
+            mode: mode
+        )
+    }
+
+    /// The pre-flight card's fix button.
+    func fixPreflightIssue(_ issue: PreflightCheck.Issue) {
+        switch issue {
+        case .screenRecordingMissing, .accessibilityMissing:
+            repairPermissions()
+        case .noHealthyModel:
+            break // the popover opens Settings › Connections itself
+        case .frameUnreadable, .unexpectedTask:
+            showOverlay(mode: .setup)
+        }
+        appState.preflightIssues.removeAll { $0 == issue }
+    }
+
+    func saveWorkspaceProfile(named name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let profile = WorkspaceProfile(
+            name: trimmed,
+            questionFrame: overlayController.map { $0.frame },
+            navFrame: navController.map { $0.frame },
+            assistanceMode: appState.assistanceMode.rawValue,
+            assistanceLevel: CopilotEngine.shared.level.rawValue,
+            maxSelfHealRetries: appState.maxSelfHealRetries
+        )
+        WorkspaceProfileStore.shared.save(profile)
+        appState.statusMessage = "Saved workspace profile “\(trimmed)”"
+    }
+
+    func applyWorkspaceProfile(_ profile: WorkspaceProfile) {
+        guard !appState.isAutomationRunning else {
+            appState.statusMessage = "Stop the run before switching profiles"
+            return
+        }
+        if let rect = profile.questionFrame {
+            ensureOverlay().applyFrame(rect)
+        }
+        if let rect = profile.navFrame {
+            ensureNavPanel().applyFrame(rect)
+        }
+        if let mode = AppState.AssistanceMode(rawValue: profile.assistanceMode) {
+            selectAssistanceMode(mode)
+        }
+        if let level = AssistanceLevel(rawValue: profile.assistanceLevel) {
+            CopilotEngine.shared.level = level
+        }
+        appState.maxSelfHealRetries = max(0, min(6, profile.maxSelfHealRetries))
+        automationEngine.updateNavPlan(nil)
+        appState.statusMessage = "Workspace profile “\(profile.name)” applied"
+    }
+
+    /// Asks for a name, then saves the current frames and settings as a profile.
+    func promptSaveWorkspaceProfile() {
+        let alert = NSAlert()
+        alert.messageText = "Save Workspace Profile"
+        alert.informativeText = "Stores the QuestionFrame and NavFrame positions, mode, assistance level and repair limit."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+        field.placeholderString = "e.g. Web Dev Split IDE"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate()
+        alert.window.initialFirstResponder = field
+        if alert.runModal() == .alertFirstButtonReturn {
+            saveWorkspaceProfile(named: field.stringValue)
+        }
+    }
+
+    func exportStudyNotes() {
+        let panel = NSSavePanel()
+        panel.title = "Export Study Notes"
+        panel.nameFieldStringValue = "OpticCue Study Notes.md"
+        panel.allowedContentTypes = [.init(filenameExtension: "md") ?? .plainText]
+        NSApp.activate()
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try appState.studyNotesMarkdown().write(to: url, atomically: true, encoding: .utf8)
+            appState.statusMessage = "Study notes saved to \(url.lastPathComponent)"
+        } catch {
+            showTransientErrorPill("Export", status: "Couldn't save: \(error.localizedDescription)")
+        }
+    }
+
     // MARK: - Copilot
 
     private func copilotRunContext(label: String) -> AutomationEngine.CodingRunContext? {
@@ -723,12 +827,28 @@ final class AppCoordinator: ObservableObject {
             }
             let isResuming = appState.isAutomationPaused && (automationEngine.cachedNavPlan != nil)
             let navTarget = (automationEngine.cachedNavPlan == nil) ? ensureNavPanel().captureTarget : nil
-            startAutoModeSession(
-                assistanceMode: appState.assistanceMode,
-                navTargetForCalibration: navTarget,
-                isResuming: isResuming,
-                maxSteps: nil
-            )
+            let mode = appState.assistanceMode
+            guard !isPreflighting else { return }
+            isPreflighting = true
+            appState.statusMessage = "Pre-flight check..."
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer { self.isPreflighting = false }
+                let issues = await self.runPreflight(mode: mode, target: overlayController.captureTarget)
+                self.appState.preflightIssues = issues
+                if let blocking = issues.first(where: \.isBlocking) {
+                    self.appState.statusMessage = "Not started: \(blocking.message)"
+                    self.showTransientErrorPill("Pre-flight", status: blocking.message)
+                    DiagnosticLog.shared.record("Pre-flight blocked: " + issues.map(\.message).joined(separator: " | "))
+                    return
+                }
+                self.startAutoModeSession(
+                    assistanceMode: mode,
+                    navTargetForCalibration: navTarget,
+                    isResuming: isResuming,
+                    maxSteps: nil
+                )
+            }
             return
         }
 
@@ -1599,6 +1719,7 @@ private struct SettingsView: View {
                     in: 0...6
                 )
                 .disabled(!appState.autoRunSelfHeal)
+                AssistanceLevelPicker(copilot: CopilotEngine.shared, isLocked: appState.isAutomationRunning)
                 HStack {
                     Toggle("Skip already completed questions", isOn: $appState.skipCompletedQuestions)
                     Spacer()
@@ -2196,6 +2317,12 @@ final class OverlayWindowController {
     func saveFrame() {
         panel.saveFrame()
     }
+
+    var frame: NSRect { panel.frame }
+
+    func applyFrame(_ rect: NSRect) {
+        panel.applyFrame(rect)
+    }
 }
 
 @MainActor
@@ -2224,5 +2351,11 @@ final class NavWindowController {
 
     func saveFrame() {
         panel.saveFrame()
+    }
+
+    var frame: NSRect { panel.frame }
+
+    func applyFrame(_ rect: NSRect) {
+        panel.applyFrame(rect)
     }
 }

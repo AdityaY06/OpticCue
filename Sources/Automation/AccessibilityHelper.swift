@@ -40,24 +40,12 @@ enum AccessibilityHelper {
         forNormalizedTopLeftRect normalizedRect: CGRect,
         insideQuartzRect containerRect: CGRect
     ) -> CGPoint {
-        CGPoint(
-            x: containerRect.minX + normalizedRect.midX * containerRect.width,
-            y: containerRect.minY + normalizedRect.midY * containerRect.height
-        )
+        CoordinateMapper.quartzPoint(normalized: CGPoint(x: normalizedRect.midX, y: normalizedRect.midY), inQuartzFrame: containerRect)
     }
 
     /// Converts a Vision normalized `[0, 1]` bounding box (bottom-left origin) into a top-left `[0, 1]` rect.
     static func topLeftNormalizedRect(fromVisionNormalizedRect visionRect: CGRect) -> CGRect {
-        let minX = min(max(visionRect.minX, 0), 1)
-        let minY = min(max(visionRect.minY, 0), 1)
-        let maxX = min(max(visionRect.maxX, minX), 1)
-        let maxY = min(max(visionRect.maxY, minY), 1)
-        return CGRect(
-            x: minX,
-            y: min(max(1.0 - maxY, 0), 1),
-            width: maxX - minX,
-            height: maxY - minY
-        )
+        CoordinateMapper.topLeftNormalizedRect(fromVisionNormalizedRect: visionRect)
     }
 
     /// Maps a Vision normalized bounding box (bottom-left origin inside a crop) to Quartz CGEvent coordinates
@@ -97,7 +85,17 @@ enum AccessibilityHelper {
         moveCursor(to: point)
     }
 
-    static func postLeftClick(at point: CGPoint) async throws {
+    /// Quartz bounds of every active display (multi-monitor safe; secondary displays may be negative).
+    static func activeDisplayBounds() -> [CGRect] {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return [] }
+        return ids.prefix(Int(count)).map { CGDisplayBounds($0) }
+    }
+
+    static func postLeftClick(at requestedPoint: CGPoint) async throws {
+        let point = CoordinateMapper.clampToDisplays(requestedPoint, displays: activeDisplayBounds())
         releaseAllModifiers()
         CGWarpMouseCursorPosition(point)
         CGAssociateMouseAndMouseCursorPosition(boolean_t(1))

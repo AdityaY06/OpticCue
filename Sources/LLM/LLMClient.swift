@@ -616,8 +616,54 @@ enum LLMClient {
         do {
             return try JSONDecoder().decode(T.self, from: data)
         } catch {
+            // Providers that ignore JSON mode often leave trailing commas: repair once and retry.
+            let repaired = removingTrailingCommas(cleaned)
+            if repaired != cleaned, let repairedData = repaired.data(using: .utf8),
+               let value = try? JSONDecoder().decode(T.self, from: repairedData) {
+                return value
+            }
             throw LLMError.invalidResponse("JSON parse failed: \(error.localizedDescription)")
         }
+    }
+
+    /// Removes commas directly before `}` or `]` outside string literals.
+    nonisolated static func removingTrailingCommas(_ json: String) -> String {
+        var output = ""
+        var pendingComma = ""
+        var inString = false
+        var escaped = false
+        for ch in json {
+            if inString {
+                output.append(ch)
+                if escaped { escaped = false } else if ch == "\\" { escaped = true } else if ch == "\"" { inString = false }
+                continue
+            }
+            if !pendingComma.isEmpty {
+                if ch.isWhitespace { pendingComma.append(ch); continue }
+                if ch == "}" || ch == "]" {
+                    output.append(contentsOf: pendingComma.dropFirst())
+                } else {
+                    output.append(contentsOf: pendingComma)
+                }
+                pendingComma = ""
+            }
+            if ch == "," { pendingComma = ","; continue }
+            if ch == "\"" { inString = true }
+            output.append(ch)
+        }
+        output.append(contentsOf: pendingComma)
+        return output
+    }
+
+    /// True when the text holds a JSON object, after stripping fences / preamble and trailing commas.
+    nonisolated static func isRepairableJSON(_ text: String) -> Bool {
+        let cleaned = extractJSONObjectString(from: text)
+        for candidate in [cleaned, removingTrailingCommas(cleaned)] {
+            if let data = candidate.data(using: .utf8), (try? JSONSerialization.jsonObject(with: data)) is [String: Any] {
+                return true
+            }
+        }
+        return false
     }
 
     nonisolated static func extractJSONObjectString(from text: String) -> String {

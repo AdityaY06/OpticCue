@@ -200,6 +200,38 @@ enum LLMRouter {
     }
 
     nonisolated static let requestTimeoutSeconds: TimeInterval = 12.0
+    /// Whole-request watchdogs: a hung socket can never freeze a run.
+    nonisolated static let fastTierDeadline: Duration = .seconds(15)
+    nonisolated static let reasoningTierDeadline: Duration = .seconds(35)
+    nonisolated static let localDeadline: Duration = .seconds(120)
+
+    /// Long answers (code, reasoning) get the longer watchdog; short structured answers the fast one.
+    nonisolated static func requestDeadline(maxTokens: Int, isLocal: Bool) -> Duration {
+        if isLocal { return localDeadline }
+        return maxTokens >= 2048 ? reasoningTierDeadline : fastTierDeadline
+    }
+
+    struct DeadlineExceeded: LocalizedError {
+        let seconds: Int
+        var errorDescription: String? { "No answer within \(seconds) s" }
+    }
+
+    /// Runs `operation`, throwing `DeadlineExceeded` (and cancelling it) once `deadline` passes.
+    nonisolated static func withDeadline<T: Sendable>(
+        _ deadline: Duration,
+        operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask { try await operation() }
+            group.addTask {
+                try await Task.sleep(for: deadline)
+                throw DeadlineExceeded(seconds: Int(deadline.components.seconds))
+            }
+            defer { group.cancelAll() }
+            guard let first = try await group.next() else { throw CancellationError() }
+            return first
+        }
+    }
     /// On-device models may need to load into memory first; CPU-only Macs are slower still.
     nonisolated static let localRequestTimeoutSeconds: TimeInterval = 120.0
     nonisolated static let lowConfidenceThreshold: Double = 0.70
@@ -2284,24 +2316,28 @@ extension LLMRouter {
                 triedAny = true
                 await onStatusUpdate?("Solving via \(slot.name) · \(AppState.friendlyModelDisplayName(model))...")
                 let start = ContinuousClock.now
+                let isLocal = URL(string: slot.baseURL).map(isLocalHostURL) ?? false
+                let deadline = requestDeadline(maxTokens: maxTokens, isLocal: isLocal)
                 do {
-                    let parsed: ParsedCompletion
-                    let headers: [String: String]
-                    if isAnthropicRequest(slot: slot) {
-                        let response = try await postAnthropic(baseURL: slot.baseURL, model: model, apiKey: slot.apiKey, systemPrompt: systemPrompt, userPrompt: userPrompt, jpegData: jpegData, maxTokens: maxTokens)
-                        parsed = try extractAnthropicCompletion(from: response.data)
-                        headers = response.headers
-                    } else if slot.provider == .gemini {
-                        let response = try await postGemini(baseURL: slot.baseURL, model: model, apiKey: slot.apiKey, systemPrompt: systemPrompt, userPrompt: userPrompt, jpegData: jpegData, maxTokens: maxTokens, schema: geminiSchema)
-                        parsed = try extractGeminiCompletion(from: response.data)
-                        headers = response.headers
-                    } else {
-                        let response = try await postOpenAICompatible(provider: slot.provider, baseURL: slot.baseURL, model: model, apiKey: slot.apiKey, systemPrompt: systemPrompt, userPrompt: userPrompt, jpegData: jpegData, maxTokens: maxTokens)
-                        parsed = try extractOpenAICompletion(from: response.data)
-                        headers = response.headers
+                    let (parsed, headers) = try await withDeadline(deadline) { () async throws -> (ParsedCompletion, [String: String]) in
+                        if isAnthropicRequest(slot: slot) {
+                            let response = try await postAnthropic(baseURL: slot.baseURL, model: model, apiKey: slot.apiKey, systemPrompt: systemPrompt, userPrompt: userPrompt, jpegData: jpegData, maxTokens: maxTokens)
+                            return (try extractAnthropicCompletion(from: response.data), response.headers)
+                        } else if slot.provider == .gemini {
+                            let response = try await postGemini(baseURL: slot.baseURL, model: model, apiKey: slot.apiKey, systemPrompt: systemPrompt, userPrompt: userPrompt, jpegData: jpegData, maxTokens: maxTokens, schema: geminiSchema)
+                            return (try extractGeminiCompletion(from: response.data), response.headers)
+                        } else {
+                            let response = try await postOpenAICompatible(provider: slot.provider, baseURL: slot.baseURL, model: model, apiKey: slot.apiKey, systemPrompt: systemPrompt, userPrompt: userPrompt, jpegData: jpegData, maxTokens: maxTokens)
+                            return (try extractOpenAICompletion(from: response.data), response.headers)
+                        }
                     }
                     guard !parsed.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                         throw LLMClient.LLMError.invalidResponse("Empty completion")
+                    }
+                    // JSON was asked for: a reply that cannot be repaired into JSON fails over to the next model.
+                    if geminiSchema != .none, !LLMClient.isRepairableJSON(parsed.text) {
+                        await DiagnosticLog.shared.record("\(slot.name) · \(model): unreadable JSON — trying the next model")
+                        throw LLMClient.LLMError.invalidResponse("Malformed JSON from \(model)")
                     }
                     ModelHealthStore.shared.recordSuccess(apiKey: slot.apiKey, baseURL: slot.baseURL, model: model, latencyMs: elapsedMilliseconds(since: start))
                     await quotaEngine.recordSuccess(
@@ -2319,6 +2355,10 @@ extension LLMRouter {
                     )
                 } catch is CancellationError {
                     throw CancellationError()
+                } catch let timeout as DeadlineExceeded {
+                    lastError = timeout
+                    ModelHealthStore.shared.recordFailure(apiKey: slot.apiKey, baseURL: slot.baseURL, model: model, statusCode: nil, message: "Timed out", timedOut: true)
+                    await DiagnosticLog.shared.record("\(slot.name) · \(model): \(timeout.localizedDescription) — trying the next model")
                 } catch let httpError as HTTPErrorWithHeaders {
                     lastError = httpError
                     ModelHealthStore.shared.recordFailure(apiKey: slot.apiKey, baseURL: slot.baseURL, model: model, statusCode: httpError.statusCode, message: httpError.message)

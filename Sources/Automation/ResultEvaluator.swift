@@ -46,12 +46,29 @@ enum ResultEvaluator {
             && !lower.contains("not passed")
         let perfectScore = percent.map { $0 >= 100 } ?? false
 
+        // Any "0/1" (or "0 / 3") check row is a failing check, whatever the headline says.
+        let zeroScoreCheck = lower.range(of: #"(?:^|[\s(\[])0\s*/\s*[1-9]\d?(?:$|[\s)\]])"#, options: .regularExpression) != nil
+        if zeroScoreCheck, report.status != .failed {
+            report.status = .failed
+            if report.failures.isEmpty { report.failures = TestResultParser.failureLines(in: text) }
+        }
+
         let isPerfect = report.failureKind == nil
+            && !zeroScoreCheck
             && zeroFailed
             && (perfectScore || (percent == nil && explicitPass && report.status == .passed))
         if isPerfect { report.status = .passed }
 
         return Evaluation(report: report, percent: percent, isPerfect: isPerfect, passedChecks: passedCheckLines(in: text))
+    }
+
+    /// Compact score for logs and the HUD: "13/18", "12/12", "72%", or the verdict.
+    nonisolated static func scoreLabel(_ evaluation: Evaluation) -> String {
+        let report = evaluation.report
+        if let score = report.score, let maxScore = report.maxScore { return "\(score)/\(maxScore)" }
+        if let passed = report.passedCount, let total = report.totalCount { return "\(passed)/\(total)" }
+        if let percent = evaluation.percent { return "\(percent)%" }
+        return report.failureKind ?? (evaluation.isPerfect ? "Passed" : "Not passed")
     }
 
     /// Lines naming checks that already pass (✓, "passed", "correct"), so a repair keeps them.
@@ -80,6 +97,17 @@ enum ResultEvaluator {
             }
         }
         return all
+    }
+
+    /// Error lines from a Console / Output pane (uncaught exceptions, tracebacks), to add to a repair.
+    nonisolated static func consoleErrors(in text: String) -> [String] {
+        let pattern = #"(?i)\b(uncaught|exception|traceback|syntaxerror|referenceerror|typeerror|rangeerror|nameerror|indentationerror|segmentation fault|error:|failed to load|is not defined|cannot read propert)"#
+        var seen = Set<String>()
+        return text.components(separatedBy: .newlines).compactMap { raw in
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            guard line.count >= 6, line.count <= 300, line.range(of: pattern, options: .regularExpression) != nil else { return nil }
+            return seen.insert(line.lowercased()).inserted ? "Console: " + line : nil
+        }
     }
 
     /// A stable identity for a set of failures, to notice the same failures coming back after a repair.

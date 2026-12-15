@@ -67,7 +67,8 @@ enum ScreenTaskClassifier {
     /// Pane tabs that are never code files.
     nonisolated static let nonCodeTabs: Set<String> = [
         "description", "results", "result", "submits", "submissions", "solutions", "live preview",
-        "preview", "full screen", "console", "testcase", "test result", "editorial", "notes"
+        "preview", "full screen", "console", "testcase", "test result", "editorial", "notes",
+        "files", "run", "submit", "reset", "output", "terminal"
     ]
 
     nonisolated static func normalize(_ text: String) -> String {
@@ -120,8 +121,11 @@ enum ScreenTaskClassifier {
     nonisolated static func classify(_ lines: [ScreenLine]) -> ScreenClassification {
         var signals: [String] = []
 
+        var seenTabs = Set<String>()
         let fileTabs = lines
-            .filter { isWebFileName($0.text) && $0.rect.minY < 0.6 }
+            .filter { isWebFileName($0.text) && $0.rect.minY < 0.6 && !nonCodeTabs.contains(normalize($0.text)) }
+            .sorted { $0.rect.minY == $1.rect.minY ? $0.rect.minX < $1.rect.minX : $0.rect.minY < $1.rect.minY }
+            .filter { seenTabs.insert(normalize($0.text)).inserted }
             .sorted { $0.rect.minX < $1.rect.minX }
         let languageLine = lines.first { languageName(for: $0.text) != nil && $0.text.count <= 24 }
         let codeHeader = lines.first { isCodeHeader($0.text) }

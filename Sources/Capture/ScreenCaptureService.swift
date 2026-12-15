@@ -259,21 +259,11 @@ enum ScreenCaptureService {
     }
 
     static func quartzRect(fromAppKitRect rect: CGRect, primaryDisplayHeight: CGFloat) -> CGRect {
-        CGRect(
-            x: rect.origin.x,
-            y: primaryDisplayHeight - rect.maxY,
-            width: rect.width,
-            height: rect.height
-        )
+        CoordinateMapper.quartzRect(fromAppKitRect: rect, primaryDisplayHeight: primaryDisplayHeight)
     }
 
     static func appKitRect(fromQuartzRect rect: CGRect, primaryDisplayHeight: CGFloat) -> CGRect {
-        CGRect(
-            x: rect.origin.x,
-            y: primaryDisplayHeight - rect.maxY,
-            width: rect.width,
-            height: rect.height
-        )
+        CoordinateMapper.appKitRect(fromQuartzRect: rect, primaryDisplayHeight: primaryDisplayHeight)
     }
 
     static func bestDisplay(

@@ -115,6 +115,14 @@ class DraggableOverlayPanel: NSPanel {
         UserDefaults.standard.set(dict, forKey: frameDefaultsKey)
     }
 
+    /// Moves / resizes the frame (Workspace Profiles) and remembers it like a manual drag would.
+    func applyFrame(_ rect: NSRect) {
+        let size = NSSize(width: max(rect.width, panelMinSize.width), height: max(rect.height, panelMinSize.height))
+        setFrame(NSRect(origin: rect.origin, size: size), display: true)
+        didChangeFrameGeometry()
+        saveFrame()
+    }
+
     func resetDragSessions() {
         moveSession = nil
         resizeSession = nil

@@ -380,7 +380,7 @@ struct RunHUDView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.white)
 
-                if appState.assistanceMode == .autoPilot, let task = appState.activeTaskLabel {
+                if appState.assistanceMode == .autoPilot || appState.assistanceMode == .autoInput, let task = appState.activeTaskLabel {
                     Text(task)
                         .font(.caption2.weight(.semibold))
                         .padding(.horizontal, 6)
@@ -414,6 +414,25 @@ struct RunHUDView: View {
                         .padding(.vertical, 2)
                         .background(Color.white.opacity(0.12), in: Capsule())
                         .foregroundStyle(.white.opacity(0.85))
+                }
+
+                if appState.passPulse {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(OverlayStyle.emeraldGreen)
+                        .symbolEffect(.bounce, value: appState.passPulse)
+                        .transition(.scale.combined(with: .opacity))
+                        .help("100% — moving on")
+                }
+
+                if let badge = appState.selfHealBadge {
+                    Label(badge, systemImage: "wrench.adjustable")
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(OverlayStyle.warningAmber.opacity(0.25), in: Capsule())
+                        .foregroundStyle(OverlayStyle.warningAmber)
+                        .transition(.scale.combined(with: .opacity))
                 }
 
                 if appState.isAutomationPaused {

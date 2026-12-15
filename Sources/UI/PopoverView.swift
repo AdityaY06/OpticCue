@@ -61,7 +61,9 @@ struct MenuBarContentView: View {
 
                 Group {
                     if selectedDrawer == .sessionLog {
-                        SessionLogDrawerView(appState: appState, copiedFeedback: $copiedSessionMarkdown)
+                        SessionLogDrawerView(appState: appState, copiedFeedback: $copiedSessionMarkdown) {
+                            coordinator.exportStudyNotes()
+                        }
                             .transition(.asymmetric(insertion: .move(edge: .trailing).combined(with: .opacity), removal: .opacity))
                     } else {
                         controlsBody
@@ -242,6 +244,29 @@ struct MenuBarContentView: View {
             if appState.assistanceMode == .autoPilot {
                 AssistanceLevelPicker(copilot: CopilotEngine.shared, isLocked: isAutomationLive)
                     .ocAppear(3)
+            }
+
+            WorkspaceProfilesRow(store: WorkspaceProfileStore.shared, isLocked: isAutomationLive) { profile in
+                coordinator.applyWorkspaceProfile(profile)
+            } onSave: {
+                coordinator.promptSaveWorkspaceProfile()
+            } onDelete: { profile in
+                WorkspaceProfileStore.shared.delete(profile)
+            }
+            .ocAppear(3)
+
+            if !appState.preflightIssues.isEmpty {
+                PreflightCard(issues: appState.preflightIssues) { issue in
+                    if issue == .noHealthyModel {
+                        appState.preflightIssues.removeAll { $0 == issue }
+                        open(.connections)
+                    } else {
+                        coordinator.fixPreflightIssue(issue)
+                    }
+                } onDismiss: {
+                    appState.preflightIssues = []
+                }
+                .transition(.move(edge: .top).combined(with: .opacity))
             }
 
             actionArea
@@ -903,6 +928,7 @@ struct FuelProgressBar: View {
 struct SessionLogDrawerView: View {
     @ObservedObject var appState: AppState
     @Binding var copiedFeedback: Bool
+    var onExportStudyNotes: () -> Void = {}
 
     private var averageConfidence: Double {
         guard !appState.sessionLog.isEmpty else { return 0 }
@@ -955,6 +981,14 @@ struct SessionLogDrawerView: View {
                             .contentTransition(.symbolEffect(.replace))
                     }
                     .buttonStyle(OCTileButtonStyle(tint: OC.indigo, isProminent: true))
+
+                    Button {
+                        onExportStudyNotes()
+                    } label: {
+                        Label("Study Notes", systemImage: "square.and.arrow.down")
+                    }
+                    .buttonStyle(OCTileButtonStyle(tint: OC.violet))
+                    .help("Export Markdown study notes: questions, solutions, mistakes fixed and explanations")
 
                     Button(role: .destructive) {
                         withAnimation(OC.spring) { appState.clearSessionLog() }
@@ -1024,6 +1058,11 @@ struct SessionLogRowCard: View {
             Text(entry.questionSnippet)
                 .font(.system(size: 11, weight: .medium))
                 .lineLimit(2)
+            if !entry.scoreProgression.isEmpty {
+                Label(StudyNotesExporter.progressionSummary(entry.scoreProgression), systemImage: "chart.line.uptrend.xyaxis")
+                    .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(StudyNotesExporter.isFullScore(entry.scoreProgression.last ?? "") ? OC.mint : OC.amber)
+            }
             Text(entry.reasoning)
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
@@ -1165,5 +1204,78 @@ struct AskOpticCueBar: View {
         guard !question.isEmpty else { return }
         text = ""
         onAsk(question)
+    }
+}
+
+
+/// Saved frame + behaviour presets per workspace layout.
+struct WorkspaceProfilesRow: View {
+    @ObservedObject var store: WorkspaceProfileStore
+    var isLocked: Bool
+    var onApply: (WorkspaceProfile) -> Void
+    var onSave: () -> Void
+    var onDelete: (WorkspaceProfile) -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "rectangle.3.group")
+                .foregroundStyle(OC.cyan)
+            Menu {
+                if store.profiles.isEmpty {
+                    Text("No saved profiles yet")
+                }
+                ForEach(store.profiles) { profile in
+                    Button("\(profile.name) — \(profile.detail)") { onApply(profile) }
+                }
+                Divider()
+                Button("Save Current Layout…", action: onSave)
+                if !store.profiles.isEmpty {
+                    Menu("Delete") {
+                        ForEach(store.profiles) { profile in
+                            Button(profile.name, role: .destructive) { onDelete(profile) }
+                        }
+                    }
+                }
+            } label: {
+                Text(store.profiles.isEmpty ? "Workspace Profiles" : "Workspace Profiles (\(store.profiles.count))")
+                    .font(.system(size: 12))
+            }
+            .menuStyle(.borderlessButton)
+            .disabled(isLocked)
+            Spacer()
+        }
+        .ocCard(tint: OC.cyan, padding: 8)
+    }
+}
+
+/// Setup problems found before a run, each with a one-click fix.
+struct PreflightCard: View {
+    let issues: [PreflightCheck.Issue]
+    var onFix: (PreflightCheck.Issue) -> Void
+    var onDismiss: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Image(systemName: "checklist.unchecked").foregroundStyle(OC.amber)
+                Text("Pre-flight check").font(.system(size: 12.5, weight: .semibold))
+                Spacer()
+                Button(action: onDismiss) { Image(systemName: "xmark") }
+                    .buttonStyle(.borderless)
+            }
+            ForEach(Array(issues.enumerated()), id: \.offset) { _, issue in
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: issue.isBlocking ? "exclamationmark.triangle.fill" : "info.circle")
+                        .foregroundStyle(issue.isBlocking ? OC.amber : .secondary)
+                    Text(issue.message)
+                        .font(.system(size: 11.5))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button(issue.fixTitle) { onFix(issue) }
+                        .controlSize(.small)
+                }
+            }
+        }
+        .ocCard(tint: OC.amber, padding: 9)
     }
 }
