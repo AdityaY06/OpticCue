@@ -224,6 +224,7 @@ final class OverlayPanel: DraggableOverlayPanel {
     private let onTogglePause: (() -> Void)?
     private let onStepOnce: (() -> Void)?
     private let onStopAutomation: (() -> Void)?
+    private let onHideFrames: (() -> Void)?
     private var cancellables: Set<AnyCancellable> = []
     private var lastAppliedMode: AppState.Mode?
 
@@ -240,8 +241,10 @@ final class OverlayPanel: DraggableOverlayPanel {
         onStartArmed: (() -> Void)? = nil,
         onTogglePause: (() -> Void)? = nil,
         onStepOnce: (() -> Void)? = nil,
-        onStopAutomation: (() -> Void)? = nil
+        onStopAutomation: (() -> Void)? = nil,
+        onHideFrames: (() -> Void)? = nil
     ) {
+        self.onHideFrames = onHideFrames
         self.appState = appState
         self.onStartArmed = onStartArmed
         self.onTogglePause = onTogglePause
@@ -304,6 +307,13 @@ final class OverlayPanel: DraggableOverlayPanel {
             },
             onMoveEnded: { [weak self] in
                 self?.endMoveDrag()
+            },
+            onHide: { [weak self] in
+                if let onHideFrames = self?.onHideFrames {
+                    onHideFrames()
+                } else {
+                    self?.hideFrames()
+                }
             }
         )
         let headerHosting = OverlayHostingView(rootView: headerView)
@@ -376,6 +386,19 @@ final class OverlayPanel: DraggableOverlayPanel {
         syncAccessoryPanels()
     }
 
+    /// Takes the QuestionFrame and its header / Run HUD off screen (the saved position is kept).
+    func hideFrames() {
+        if lastAppliedMode == .setup && isVisible {
+            saveFrame()
+        }
+        resetDragSessions()
+        allowsDragInteraction = false
+        ignoresMouseEvents = true
+        orderOut(nil)
+        lastAppliedMode = nil
+        syncAccessoryPanels()
+    }
+
     private func applyMode(_ newMode: AppState.Mode, orderFront: Bool) {
         let previousMode = lastAppliedMode
         lastAppliedMode = newMode
@@ -393,7 +416,9 @@ final class OverlayPanel: DraggableOverlayPanel {
             if orderFront {
                 self.orderFrontRegardless()
             }
-            appState.statusMessage = "Setup Mode — drag or resize frame"
+            if isVisible {
+                appState.statusMessage = "Setup Mode — drag or resize frame"
+            }
         case .armed:
             self.ignoresMouseEvents = true
             if orderFront {

@@ -83,6 +83,33 @@ struct ConnectionsHubSections: View {
             Toggle("Re-arrange automatically when providers change", isOn: $appState.autoArrangeWaterfall)
 
             let preview = appState.rankedWaterfallPreview()
+            if let active = appState.activeModelSummary(isPro: isPro) {
+                Label(active.text, systemImage: active.isHealthy ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(active.isHealthy ? Color.green : Color.orange)
+            }
+            if !appState.connections.isEmpty {
+                Button {
+                    Task {
+                        for connection in appState.connections where connection.isEnabled {
+                            await appState.verifyModels(connectionID: connection.id, force: true)
+                        }
+                        rearrangeIfAuto()
+                    }
+                } label: {
+                    if appState.verifyingConnectionIDs.isEmpty {
+                        Label("Test Models Now", systemImage: "stethoscope")
+                    } else {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            Text("Testing which models answer…")
+                        }
+                    }
+                }
+                .controlSize(.small)
+                .disabled(!appState.verifyingConnectionIDs.isEmpty)
+                .help("Sends a tiny request to each top model so only working ones are used")
+            }
             if preview.isEmpty {
                 Text(appState.connections.isEmpty
                      ? "Connect a provider to see the ranked waterfall."
@@ -274,6 +301,15 @@ struct ConnectionsHubSections: View {
             }
             Spacer()
             HStack(spacing: 6) {
+                if let health = appState.healthRecord(connectionID: item.connectionID, model: item.model.id) {
+                    Text(health.status.isUsable ? (health.latencyMs.map { "\($0)ms" } ?? health.status.label) : health.status.label)
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background((health.status.isUsable ? Color.green : Color.orange).opacity(0.15), in: Capsule())
+                        .foregroundStyle(health.status.isUsable ? Color.green : Color.orange)
+                        .help(health.detail.isEmpty ? health.status.label : health.detail)
+                }
                 Text(String(repeating: "★", count: item.capability.qualityStars))
                     .foregroundStyle(.yellow)
                     .help(String(format: "Accuracy %.1f / 10 (%@)", item.capability.quality, item.capability.source))

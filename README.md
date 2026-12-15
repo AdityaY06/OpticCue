@@ -7,6 +7,13 @@
 
 Native macOS menu-bar vision overlay built with **Swift 6**, **ScreenCaptureKit**, **Apple Vision OCR**, and multi-provider LLM grounding (Gemini, Groq, OpenRouter, Mistral, Anthropic, any OpenAI-compatible endpoint, and on-device Gemma via Ollama).
 
+## What's New in v2.4.1
+
+- **Always a working default model.** OpticCue now sends a tiny test request to your top models when you connect a key, at launch, and on **Test Models Now**, and uses the fastest one that actually answers. Models with no free quota, overloaded or removed for your key are skipped automatically (each one is re-tried later).
+- **Fixed: free plan sent requests with no key.** After a fresh install, the free tier could pick an old empty “Gemini” slot instead of your connected key. It now always uses a slot that has a key.
+- **Hide the frames any time.** New **Hide** button on the QuestionFrame header, **Hide Frames** in the menu-bar popover, and a **⌘⇧F** shortcut to show or hide them. Hiding also stops any run.
+- Settings › Connections shows which model is in use and a Working / No free quota / Busy label on each ranked model.
+
 ## What's New in v2.4.0
 
 - **Smart AutoPilot for coding:** detects web-dev IDEs (multi-file), algorithm IDEs (Python / C++ / Java / JS / TS), MCQs and text answers in mixed sessions, and follows the on-screen `X/N` counter across sections.
@@ -40,7 +47,7 @@ brew install --cask AdityaY06/tap/opticcue
 
 ## Manual `.dmg` Install
 
-1. Download `OpticCue-2.4.0.dmg` from [GitHub Releases](https://github.com/AdityaY06/OpticCue-Releases/releases/latest) and drag **OpticCue** into **Applications**.
+1. Download `OpticCue-2.4.1.dmg` from [GitHub Releases](https://github.com/AdityaY06/OpticCue-Releases/releases/latest) and drag **OpticCue** into **Applications**.
 2. Clear the macOS quarantine flag once in Terminal:
 
 ~~~bash

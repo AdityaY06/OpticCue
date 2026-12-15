@@ -294,6 +294,7 @@ struct QuestionHeaderChromeView: View {
     var onStartArmed: () -> Void
     var onMoveChanged: () -> Void = {}
     var onMoveEnded: () -> Void = {}
+    var onHide: () -> Void = {}
 
     var body: some View {
         HStack(spacing: 8) {
@@ -321,6 +322,15 @@ struct QuestionHeaderChromeView: View {
             )
 
             Spacer(minLength: 4)
+
+            Button(action: onHide) {
+                Label("Hide", systemImage: "eye.slash")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("Remove the frames from the screen (⌘⇧F brings them back)")
+            .shadow(color: .black.opacity(0.25), radius: 3, y: 1)
 
             Button(action: onStartArmed) {
                 Label("Start", systemImage: "play.fill")

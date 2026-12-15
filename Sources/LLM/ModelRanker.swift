@@ -229,8 +229,24 @@ enum ModelRanker {
         requireVision: Bool,
         freeOnly: Bool = false,
         perConnection: Int,
-        maxSlots: Int
+        maxSlots: Int,
+        health: ((UUID, String) -> (rank: Int, latencyMs: Int))? = nil
     ) -> [RankedModel] {
+        // Live health decides first: verified-working models (fastest first) beat untested ones, and models that
+        // failed for this key (no free quota, removed, overloaded) are dropped while any alternative exists.
+        func priority(_ item: RankedModel) -> Double {
+            guard let health else { return item.score }
+            let state = health(item.connectionID, item.model.id)
+            let tierBonus: Double
+            switch state.rank {
+            case 0: tierBonus = 1000
+            case 1: tierBonus = 0
+            case 2: tierBonus = -300
+            default: tierBonus = -2000
+            }
+            let latencyPenalty = state.latencyMs == Int.max ? 0 : Double(min(state.latencyMs, 20_000)) / 1000.0
+            return item.score + tierBonus - latencyPenalty
+        }
         var pools: [[RankedModel]] = []
         for connection in connections where connection.isEnabled {
             let ranked = connection.models.compactMap { model -> RankedModel? in
@@ -248,13 +264,15 @@ enum ModelRanker {
                     score: score(capability, strategy: strategy, preferVision: preferVision)
                 )
             }
-            .sorted { $0.score > $1.score }
-            if !ranked.isEmpty {
-                pools.append(Array(ranked.prefix(max(1, perConnection))))
+            .sorted { priority($0) > priority($1) }
+            let healthy = health == nil ? ranked : ranked.filter { health!($0.connectionID, $0.model.id).rank < 3 }
+            let usable = healthy.isEmpty ? ranked : healthy
+            if !usable.isEmpty {
+                pools.append(Array(usable.prefix(max(1, perConnection))))
             }
         }
 
-        var remaining = pools.flatMap { $0 }.sorted { $0.score > $1.score }
+        var remaining = pools.flatMap { $0 }.sorted { priority($0) > priority($1) }
         var ordered: [RankedModel] = []
         while !remaining.isEmpty && ordered.count < maxSlots {
             let best = remaining[0]
@@ -262,7 +280,7 @@ enum ModelRanker {
             // Prefer a different provider than the previous slot if it is within 12% of the best score.
             if let last = ordered.last, best.connectionID == last.connectionID,
                let alternative = remaining.firstIndex(where: {
-                   $0.connectionID != last.connectionID && $0.score >= best.score * 0.88
+                   $0.connectionID != last.connectionID && $0.score >= best.score * 0.88 && priority($0) >= priority(best) - 100
                }) {
                 pickIndex = alternative
             }

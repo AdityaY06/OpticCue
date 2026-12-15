@@ -646,6 +646,13 @@ enum LLMRouter {
             }
         }
 
+        // Skip models that recently failed for this key (no free quota, removed, overloaded, timed out),
+        // unless that would leave nothing to try.
+        let healthySlots = availableSlots.filter { ModelHealthStore.shared.isUsable($0) }
+        if !healthySlots.isEmpty && healthySlots.count < availableSlots.count {
+            availableSlots = healthySlots
+        }
+
         if availableSlots.isEmpty {
             if missingKeyCount == enabledSlots.count {
                 throw LLMClient.LLMError.missingAPIKey
@@ -696,6 +703,7 @@ enum LLMRouter {
                     maxTokens: maxTokens(for: config.assistanceMode, modelName: model)
                 )
                 let primaryLatencyMs = elapsedMilliseconds(since: callStart)
+                ModelHealthStore.shared.recordSuccess(apiKey: slot.apiKey, baseURL: slot.baseURL, model: model, latencyMs: primaryLatencyMs)
 
                 // Parse & ground BEFORE recording quota success so malformed JSON fails over cleanly.
                 var result = try parseAndFinalizeResult(
@@ -746,6 +754,7 @@ enum LLMRouter {
             } catch is CancellationError {
                 throw CancellationError()
             } catch let httpError as HTTPErrorWithHeaders {
+                ModelHealthStore.shared.recordFailure(apiKey: slot.apiKey, baseURL: slot.baseURL, model: model, statusCode: httpError.statusCode, message: httpError.message)
                 let fallbackModel = slot.fallbackModelName.trimmingCharacters(in: .whitespacesAndNewlines)
                 let hasValidFallback = !fallbackModel.isEmpty && fallbackModel != model
                 let hasNextSlot = (index + 1) < availableSlots.count
@@ -889,6 +898,9 @@ enum LLMRouter {
                 lastError = LLMClient.LLMError.httpError(httpError.statusCode, httpError.message)
                 continue
             } catch {
+                if (error as? URLError)?.code == .timedOut {
+                    ModelHealthStore.shared.recordFailure(apiKey: slot.apiKey, baseURL: slot.baseURL, model: model, statusCode: nil, message: "Timed out", timedOut: true)
+                }
                 // Malformed JSON, URL timeout (>12s), or network failure -> self-heal via next healthy slot.
                 let hasNextSlot = (index + 1) < availableSlots.count
                 if hasNextSlot {
@@ -2140,7 +2152,7 @@ extension LLMRouter {
             var models = [primary]
             if !fallback.isEmpty && fallback != primary { models.append(fallback) }
 
-            for model in models where !model.isEmpty {
+            for model in models where !model.isEmpty && ModelHealthStore.shared.isUsable(slot, model: model) {
                 try Task.checkCancellation()
                 triedAny = true
                 await onStatusUpdate?("Solving via \(slot.name) · \(AppState.friendlyModelDisplayName(model))...")
@@ -2164,6 +2176,7 @@ extension LLMRouter {
                     guard !parsed.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                         throw LLMClient.LLMError.invalidResponse("Empty completion")
                     }
+                    ModelHealthStore.shared.recordSuccess(apiKey: slot.apiKey, baseURL: slot.baseURL, model: model, latencyMs: elapsedMilliseconds(since: start))
                     await quotaEngine.recordSuccess(
                         for: slot,
                         headers: headers,
@@ -2181,6 +2194,7 @@ extension LLMRouter {
                     throw CancellationError()
                 } catch let httpError as HTTPErrorWithHeaders {
                     lastError = httpError
+                    ModelHealthStore.shared.recordFailure(apiKey: slot.apiKey, baseURL: slot.baseURL, model: model, statusCode: httpError.statusCode, message: httpError.message)
                     if httpError.statusCode == 429 || httpError.statusCode == 503 {
                         _ = await quotaEngine.recordRateLimitOrBusy(
                             for: slot,

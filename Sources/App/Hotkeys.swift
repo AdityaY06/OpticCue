@@ -15,6 +15,10 @@ extension KeyboardShortcuts.Name {
         "stopAutomation",
         initial: .init(.k, modifiers: [.command, .shift])
     )
+    static let toggleFrames = Self(
+        "toggleFrames",
+        initial: .init(.f, modifiers: [.command, .shift])
+    )
     static let togglePauseAutomation = Self(
         "togglePauseAutomation",
         initial: .init(.p, modifiers: [.command, .shift])
@@ -31,7 +35,8 @@ final class HotkeyManager {
         onCaptureQuestion: @escaping @MainActor () -> Void,
         onClearOverlay: @escaping @MainActor () -> Void,
         onStopAutomation: @escaping @MainActor () -> Void,
-        onTogglePauseAutomation: @escaping @MainActor () -> Void
+        onTogglePauseAutomation: @escaping @MainActor () -> Void,
+        onToggleFrames: @escaping @MainActor () -> Void = {}
     ) {
         stop()
 
@@ -39,7 +44,8 @@ final class HotkeyManager {
             listen(for: .captureQuestion, action: onCaptureQuestion),
             listen(for: .clearOverlay, action: onClearOverlay),
             listen(for: .stopAutomation, action: onStopAutomation),
-            listen(for: .togglePauseAutomation, action: onTogglePauseAutomation)
+            listen(for: .togglePauseAutomation, action: onTogglePauseAutomation),
+            listen(for: .toggleFrames, action: onToggleFrames)
         ]
     }
 

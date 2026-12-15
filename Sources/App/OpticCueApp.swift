@@ -8,7 +8,7 @@ enum AppBrand {
     static let githubURL = URL(string: "https://github.com/AdityaY06/OpticCue")!
 
     static var version: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.4.0"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.4.1"
     }
 }
 
@@ -122,10 +122,27 @@ final class AppCoordinator: ObservableObject {
             },
             onTogglePauseAutomation: { [weak self] in
                 self?.togglePauseResumeAutomation()
+            },
+            onToggleFrames: { [weak self] in
+                self?.toggleFrames()
             }
         )
 
         syncQuotaEngine()
+
+        // When a model in use stops working (no free quota, removed, overloaded), re-arrange so the
+        // next request goes to a model that works.
+        NotificationCenter.default.addObserver(
+            forName: ModelHealthStore.didDemoteNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if self.appState.autoArrangeWaterfall && !self.appState.connections.isEmpty {
+                    self.appState.arrangeWaterfall()
+                }
+                self.syncQuotaEngine()
+            }
+        }
 
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -133,6 +150,9 @@ final class AppCoordinator: ObservableObject {
             self.enforceTierEntitlements()
             self.syncQuotaEngine()
             await self.refreshOpenRouterQuotas()
+            // Make sure the default model is one that actually answers for the saved key(s).
+            await self.appState.verifyStaleConnections()
+            self.syncQuotaEngine()
 
             if !self.appState.didCompleteOnboarding {
                 self.showOnboardingTour()
@@ -430,6 +450,29 @@ final class AppCoordinator: ObservableObject {
         if wasActive {
             DiagnosticLog.shared.record(reason)
             showTransientErrorPill("Stopped", status: reason)
+        }
+    }
+
+    /// Stops anything running and removes every frame, header and HUD from the screen.
+    func hideFrames() {
+        stopAutomation(reason: "Frames hidden")
+        cancelDismissTimers()
+        appState.clearHighlight()
+        overlayController?.hide()
+        navController?.hideForArmedMode()
+        if appState.mode != .setup {
+            appState.mode = .setup
+        }
+        isOverlayVisible = false
+        appState.statusMessage = "Frames hidden — ⌘⇧F or Frames to show them again"
+    }
+
+    /// ⌘⇧F: show the frames for setup, or hide them if they are on screen.
+    func toggleFrames() {
+        if overlayController?.isVisible == true || navController?.isVisible == true {
+            hideFrames()
+        } else {
+            showOverlay(mode: .setup)
         }
     }
 
@@ -962,6 +1005,9 @@ final class AppCoordinator: ObservableObject {
             },
             onStopAutomation: { [weak self] in
                 self?.stopAutomation(reason: "Automation stopped from HUD")
+            },
+            onHideFrames: { [weak self] in
+                self?.hideFrames()
             }
         )
         self.overlayController = controller
@@ -1749,6 +1795,7 @@ private struct SettingsView: View {
             Section("Global Hotkeys") {
                 KeyboardShortcuts.Recorder("Capture Question:", name: .captureQuestion)
                 KeyboardShortcuts.Recorder("Clear Overlay:", name: .clearOverlay)
+                KeyboardShortcuts.Recorder("Show / Hide Frames:", name: .toggleFrames)
                 KeyboardShortcuts.Recorder("Pause / Resume:", name: .togglePauseAutomation)
                 KeyboardShortcuts.Recorder("Stop Automation:", name: .stopAutomation)
             }
@@ -1930,15 +1977,21 @@ final class OverlayWindowController {
         onStartArmed: (() -> Void)? = nil,
         onTogglePause: (() -> Void)? = nil,
         onStepOnce: (() -> Void)? = nil,
-        onStopAutomation: (() -> Void)? = nil
+        onStopAutomation: (() -> Void)? = nil,
+        onHideFrames: (() -> Void)? = nil
     ) {
         self.panel = OverlayPanel(
             appState: appState,
             onStartArmed: onStartArmed,
             onTogglePause: onTogglePause,
             onStepOnce: onStepOnce,
-            onStopAutomation: onStopAutomation
+            onStopAutomation: onStopAutomation,
+            onHideFrames: onHideFrames
         )
+    }
+
+    func hide() {
+        panel.hideFrames()
     }
 
     var isVisible: Bool {

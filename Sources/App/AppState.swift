@@ -889,9 +889,29 @@ final class AppState: ObservableObject {
             }
         }
 
-        // Free tier or empty pool fallback: single primary Gemini slot only.
-        let primaryProfile = apiPool.first(where: { $0.usesDefaultAPIKey && $0.provider == .gemini })
+        // Free tier or empty pool fallback: single primary Gemini slot only — the first enabled Gemini slot that
+        // actually has a key (auto-arranged slots read it from their connection), best-working model first.
+        func storedKey(_ profile: APIPoolProfile) -> String {
+            let raw = profile.usesDefaultAPIKey ? (currentAPIKey() ?? "") : (KeychainStore.read(account: profile.keyAccount) ?? "")
+            return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let geminiProfiles = apiPool.filter { $0.provider == .gemini && $0.isEnabled }
+        let health = ModelHealthStore.shared
+        let primaryProfile = geminiProfiles.first(where: {
+            let key = storedKey($0)
+            return !key.isEmpty && health.isUsable(apiKey: key, baseURL: $0.baseURL, model: $0.modelName)
+        })
+            ?? geminiProfiles.first(where: { !storedKey($0).isEmpty })
+            ?? apiPool.first(where: { $0.usesDefaultAPIKey && $0.provider == .gemini })
             ?? apiPool.first(where: { $0.provider == .gemini })
+        // Fall back to the next working Gemini model on the same key, not a fixed global name.
+        let sameKeyFallback = primaryProfile.flatMap { primary in
+            let key = storedKey(primary)
+            return geminiProfiles.first {
+                $0.id != primary.id && $0.keyAccount == primary.keyAccount && $0.modelName != primary.modelName
+                    && health.isUsable(apiKey: key, baseURL: $0.baseURL, model: $0.modelName)
+            }?.modelName
+        }
         let resolvedModel = primaryProfile?.modelName
             ?? (provider == .gemini ? modelName : Provider.gemini.defaultModelName)
         let resolvedURL = primaryProfile?.baseURL
@@ -912,7 +932,7 @@ final class AppState: ObservableObject {
                 provider: .gemini,
                 baseURL: resolvedURL,
                 modelName: resolvedModel,
-                fallbackModelName: fallbackModelName,
+                fallbackModelName: sameKeyFallback ?? fallbackModelName,
                 apiKey: resolvedKey,
                 isEnabled: true,
                 dailyRequestCap: resolvedCap
@@ -1002,7 +1022,8 @@ final class AppState: ObservableObject {
         }
         connections.append(connection)
         saveConnections()
-        statusMessage = "Connected \(connection.name): \(models.count) models found"
+        statusMessage = "Connected \(connection.name): \(models.count) models found — testing which ones answer..."
+        await verifyModels(connectionID: connection.id)
         if autoArrangeWaterfall {
             arrangeWaterfall()
         }
@@ -1019,6 +1040,8 @@ final class AppState: ObservableObject {
             connections[current].models = models
             connections[current].lastRefreshedAt = Date()
             connections[current].lastError = nil
+            saveConnections()
+            await verifyModels(connectionID: id, force: true)
         } catch {
             guard let current = connections.firstIndex(where: { $0.id == id }) else { return }
             connections[current].lastError = error.localizedDescription
@@ -1052,15 +1075,95 @@ final class AppState: ObservableObject {
     }
 
     func rankedWaterfallPreview() -> [ModelRanker.RankedModel] {
-        ModelRanker.arrange(
+        let access = Dictionary(uniqueKeysWithValues: connections.map {
+            ($0.id, (key: KeychainStore.read(account: $0.keyAccount) ?? "", baseURL: $0.baseURL))
+        })
+        let store = ModelHealthStore.shared
+        return ModelRanker.arrange(
             connections: connections,
             strategy: waterfallStrategy,
             preferVision: groundingMode != .localOCR,
             requireVision: requireVisionModels,
             freeOnly: freeModelsOnly,
             perConnection: modelsPerConnection,
-            maxSlots: Self.maxPoolSlots
+            maxSlots: Self.maxPoolSlots,
+            health: { connectionID, model in
+                guard let entry = access[connectionID] else { return (1, Int.max) }
+                return (
+                    store.rank(apiKey: entry.key, baseURL: entry.baseURL, model: model),
+                    store.latency(apiKey: entry.key, baseURL: entry.baseURL, model: model)
+                )
+            }
         )
+    }
+
+    /// Number of top-ranked candidates per connection that are live-tested.
+    nonisolated static let modelsToVerify = 8
+    @Published private(set) var verifyingConnectionIDs: Set<UUID> = []
+
+    /// Live-tests a connection's best candidate models (tiny request each) so the waterfall only uses models that
+    /// actually answer for this key. Results are cached; `force` re-tests even fresh ones.
+    func verifyModels(connectionID: UUID, force: Bool = false) async {
+        guard let connection = connections.first(where: { $0.id == connectionID }), connection.isEnabled,
+              !verifyingConnectionIDs.contains(connectionID) else { return }
+        let key = KeychainStore.read(account: connection.keyAccount)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !key.isEmpty || connection.isLocal else { return }
+        let candidates = ModelRanker.arrange(
+            connections: [connection],
+            strategy: waterfallStrategy,
+            preferVision: groundingMode != .localOCR,
+            requireVision: requireVisionModels,
+            freeOnly: freeModelsOnly,
+            perConnection: Self.modelsToVerify,
+            maxSlots: Self.modelsToVerify
+        ).map(\.model.id)
+        let store = ModelHealthStore.shared
+        let toTest = force ? candidates : candidates.filter { store.record(apiKey: key, baseURL: connection.baseURL, model: $0) == nil }
+        guard !toTest.isEmpty else { return }
+
+        verifyingConnectionIDs.insert(connectionID)
+        defer { verifyingConnectionIDs.remove(connectionID) }
+        let outcomes = await ModelProbe.probe(provider: connection.provider, baseURL: connection.baseURL, apiKey: key, models: toTest)
+        let working = outcomes.filter { $0.status.isUsable }
+        if let fastest = working.min(by: { ($0.latencyMs ?? .max) < ($1.latencyMs ?? .max) }) {
+            statusMessage = "\(connection.name): \(working.count)/\(outcomes.count) models answer — fastest \(Self.friendlyModelDisplayName(fastest.model)) (\(fastest.latencyMs ?? 0)ms)"
+        } else {
+            statusMessage = "\(connection.name): none of the top \(outcomes.count) models answered — check the key or try again later"
+        }
+        DiagnosticLog.shared.record("Model check \(connection.name): " + outcomes.map { "\($0.model)=\($0.status.rawValue)" }.joined(separator: ", "))
+    }
+
+    func healthRecord(connectionID: UUID, model: String) -> ModelHealthStore.Record? {
+        guard let connection = connections.first(where: { $0.id == connectionID }) else { return nil }
+        let key = KeychainStore.read(account: connection.keyAccount) ?? ""
+        return ModelHealthStore.shared.record(apiKey: key, baseURL: connection.baseURL, model: model)
+    }
+
+    /// One line describing the model that answers first right now, for Settings.
+    func activeModelSummary(isPro: Bool = false) -> (text: String, isHealthy: Bool)? {
+        let keyed = orderedWaterfallSlots(allowMultiProviderPool: isPro).filter { $0.isEnabled && !$0.apiKey.isEmpty }
+        // The router skips models known to fail, so report the first one it will actually use.
+        guard let slot = keyed.first(where: { ModelHealthStore.shared.isUsable($0) }) ?? keyed.first else {
+            return connections.isEmpty ? nil : ("No connected model has a key — reconnect the provider", false)
+        }
+        let name = Self.friendlyModelDisplayName(slot.modelName)
+        guard let record = ModelHealthStore.shared.record(apiKey: slot.apiKey, baseURL: slot.baseURL, model: slot.modelName) else {
+            return ("Default model: \(name) — not tested yet", true)
+        }
+        if record.status.isUsable {
+            return ("Default model: \(name) — working\(record.latencyMs.map { " (\($0)ms)" } ?? "")", true)
+        }
+        return ("Default model: \(name) — \(record.status.label.lowercased()); press Test Models Now", false)
+    }
+
+    /// At launch: tests connections whose top models have no recent result, then re-arranges.
+    func verifyStaleConnections() async {
+        for connection in connections where connection.isEnabled {
+            await verifyModels(connectionID: connection.id)
+        }
+        if autoArrangeWaterfall && !connections.isEmpty {
+            arrangeWaterfall()
+        }
     }
 
     /// Rebuilds the waterfall from every connected model, best-first for the chosen strategy.
@@ -1086,7 +1189,12 @@ final class AppState: ObservableObject {
             )
         }
         let generatedKeys = Set(generated.map { "\($0.provider.rawValue)|\($0.modelName)" })
-        let keptManual = manual.filter { !generatedKeys.contains("\($0.provider.rawValue)|\($0.modelName)") || $0.usesDefaultAPIKey }
+        let hasDefaultKey = currentAPIKey() != nil
+        let keptManual = manual.filter { profile in
+            // The legacy "default key" slot is only useful while a default key exists.
+            if profile.usesDefaultAPIKey { return hasDefaultKey || generated.isEmpty }
+            return !generatedKeys.contains("\(profile.provider.rawValue)|\(profile.modelName)")
+        }
         generated.append(contentsOf: keptManual)
         apiPool = Array(generated.prefix(Self.maxPoolSlots))
         saveAPIPool()

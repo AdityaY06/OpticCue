@@ -322,14 +322,24 @@ struct MenuBarContentView: View {
             } else {
                 heroButton
                 HStack(spacing: 6) {
-                    Button {
-                        coordinator.showOverlay(mode: .setup)
-                        dismiss()
-                    } label: {
-                        Label("Frames", systemImage: "rectangle.dashed")
+                    if coordinator.isOverlayVisible {
+                        Button {
+                            withAnimation(OC.spring) { coordinator.hideFrames() }
+                        } label: {
+                            Label("Hide Frames", systemImage: "eye.slash")
+                        }
+                        .buttonStyle(OCTileButtonStyle(tint: modeTint))
+                        .help("Remove the frames from the screen (⌘⇧F)")
+                    } else {
+                        Button {
+                            coordinator.showOverlay(mode: .setup)
+                            dismiss()
+                        } label: {
+                            Label("Frames", systemImage: "rectangle.dashed")
+                        }
+                        .buttonStyle(OCTileButtonStyle(tint: modeTint))
+                        .help("Position the QuestionFrame (and NavFrame for auto modes) · ⌘⇧F")
                     }
-                    .buttonStyle(OCTileButtonStyle(tint: modeTint))
-                    .help("Position the QuestionFrame (and NavFrame for auto modes)")
 
                     if appState.assistanceMode.isAutoMode && licenseManager.canUseAutoModes {
                         Button {
