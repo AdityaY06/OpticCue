@@ -149,6 +149,15 @@ enum CodingSolver {
     }
 
     /// Removes a surrounding ```lang ... ``` fence if the model wrapped the payload in one.
+    /// Every editor tab's current contents: what OpticCue wrote, plus starter tabs it never touched.
+    nonisolated static func currentFiles(starter: [CodeFile], written: [CodeFile]) -> [CodeFile] {
+        var result = written
+        for file in starter where !written.contains(where: { $0.filename.lowercased() == file.filename.lowercased() }) {
+            result.append(file)
+        }
+        return result
+    }
+
     nonisolated static func stripFences(_ text: String) -> String {
         var trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("```") else { return text }

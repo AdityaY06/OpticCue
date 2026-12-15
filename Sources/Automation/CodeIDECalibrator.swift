@@ -134,6 +134,43 @@ enum CodeIDECalibrator {
         return resultHits > descriptionHits ? descriptionTab : nil
     }
 
+    /// The pane tab that shows evaluation output: `Results` in the left column, or `Test Result` under the
+    /// editor in DSA layouts. Never a top-bar item.
+    nonisolated static func resultsTab(in lines: [ScreenLine], splitX: CGFloat) -> ScreenLine? {
+        let keys: Set<String> = ["results", "result", "test result", "test results", "test cases result"]
+        let candidates = lines.filter { keys.contains($0.key) && $0.rect.minY > topBarFraction * 0.5 && $0.text.count <= 24 }
+        // Prefer the left-pane tab next to Description; otherwise the lower Test Result tab.
+        if let description = lines.first(where: { $0.key == "description" && $0.rect.maxX <= splitX + 0.05 }),
+           let sibling = candidates.first(where: { abs($0.rect.midY - description.rect.midY) < 0.03 }) {
+            return sibling
+        }
+        return candidates.min { $0.rect.minY < $1.rect.minY }
+    }
+
+    /// True when the visible text already is an evaluation (score, pass / fail, check rows).
+    nonisolated static func showsEvaluation(_ text: String) -> Bool {
+        let evaluation = ResultEvaluator.evaluate(text)
+        if evaluation.isPerfect || evaluation.percent != nil || evaluation.report.failureKind != nil { return true }
+        let lower = text.lowercased()
+        if lower.range(of: #"\b(not passed|passed|accepted|wrong answer|score)\b"#, options: .regularExpression) != nil { return true }
+        return lower.range(of: #"(?:^|\s)[01]\s*/\s*1(?:\s|$)"#, options: .regularExpression) != nil
+    }
+
+    enum PostSubmitStep: Equatable, Sendable {
+        /// The result is on screen: read and score it.
+        case readResults
+        /// The left pane still shows Description / Submits: open the Results tab first.
+        case openResultsTab
+        /// No result and no Results tab yet: keep polling.
+        case keepWaiting
+    }
+
+    /// What to do 1.5 s after clicking Submit.
+    nonisolated static func postSubmitStep(visibleText: String, resultsTabVisible: Bool) -> PostSubmitStep {
+        if showsEvaluation(visibleText) { return .readResults }
+        return resultsTabVisible ? .openResultsTab : .keepWaiting
+    }
+
     /// Per-question action button (`Run` / `Submit`) inside the coding area, below the top navigation bar.
     nonisolated static func actionButton(_ kind: ActionButton, in lines: [ScreenLine], classification: ScreenClassification) -> ScreenLine? {
         lines

@@ -57,11 +57,22 @@ final class AutomationEngine: ObservableObject {
         /// Adopts an on-screen `X/N` counter (the source of truth in mixed WEB DEV / CODING / QUIZ sessions).
         mutating func syncProgress(current: Int, total: Int, keepManualTotal: Bool) {
             guard current >= 1, total >= current else { return }
-            currentQuestionIndex = current
+            if Self.shouldAdoptCounterPosition(current: current, total: total, tracked: currentQuestionIndex) {
+                currentQuestionIndex = current
+            }
             if !keepManualTotal {
                 totalQuestions = total
                 navPlan = navPlan?.withTotalQuestions(total)
             }
+        }
+
+        /// An on-screen `X/N` is a position (`< 2/19 >`) or an "answered" counter (`3/3`). Its total N is always
+        /// adopted; its X only when it is a plausible position, so `3/3` never ends a run that is on question 1.
+        nonisolated static func shouldAdoptCounterPosition(current: Int, total: Int, tracked: Int) -> Bool {
+            if abs(current - tracked) <= 1 { return true }
+            // Far from where we are and at the very end: almost certainly a completion counter.
+            if current == total { return false }
+            return current < total
         }
 
         mutating func resumeSession() {
@@ -141,13 +152,26 @@ final class AutomationEngine: ObservableObject {
         }
     }
 
+    /// Detects a real (hardware) mouse move during a run, ignoring OpticCue's own synthetic pointer actions.
+    ///
+    /// - Reference-counted: nested synthetic actions keep detection off until the outermost one ends.
+    /// - After the last one ends, a grace window (400 ms) covers late-delivered events, and the baseline is
+    ///   re-set to where the cursor actually is, so the synthetic jump reads as a 0 pt move.
+    /// - A pause needs a move above 65 pt on two polls in a row (debounce against jitter).
     struct KillSwitchTracker: Sendable {
         var syntheticDepth: Int = 0
         var graceUntil: ContinuousClock.Instant?
         var expectedCursorPoint: CGPoint?
+        /// Polls in a row that saw the cursor beyond the threshold.
+        var consecutiveExceedances: Int = 0
+        /// Settings › Automation › Pause on Mouse Move. Esc and ⌘⇧K always stop a run regardless.
+        var isEnabled: Bool = true
+
+        nonisolated static let requiredConsecutiveSamples = 2
 
         mutating func beginSyntheticWindow() {
             syntheticDepth += 1
+            consecutiveExceedances = 0
         }
 
         mutating func endSyntheticWindow(
@@ -158,10 +182,40 @@ final class AutomationEngine: ObservableObject {
             syntheticDepth = max(0, syntheticDepth - 1)
             if syntheticDepth == 0 {
                 if let restoredCursor {
-                    expectedCursorPoint = restoredCursor
+                    rebaseline(to: restoredCursor)
                 }
                 graceUntil = now + graceDuration
             }
+        }
+
+        /// Accept `point` as where the cursor is meant to be (no movement counted from here).
+        mutating func rebaseline(to point: CGPoint?) {
+            if let point { expectedCursorPoint = point }
+            consecutiveExceedances = 0
+        }
+
+        /// Call on every poll. True only when the user moved the mouse: outside any synthetic window or grace,
+        /// beyond the threshold, on `requiredConsecutiveSamples` polls in a row.
+        mutating func evaluate(
+            currentCursor: CGPoint?,
+            now: ContinuousClock.Instant = .now,
+            threshold: CGFloat = AutomationEngine.manualMoveThresholdPoints
+        ) -> Bool {
+            guard isEnabled, let current = currentCursor else { return false }
+            if isSuppressed(at: now) {
+                consecutiveExceedances = 0
+                return false
+            }
+            guard let expected = expectedCursorPoint else {
+                expectedCursorPoint = current
+                return false
+            }
+            if hypot(current.x - expected.x, current.y - expected.y) > threshold {
+                consecutiveExceedances += 1
+                return consecutiveExceedances >= Self.requiredConsecutiveSamples
+            }
+            consecutiveExceedances = 0
+            return false
         }
 
         func isSuppressed(at now: ContinuousClock.Instant = .now) -> Bool {
@@ -196,8 +250,8 @@ final class AutomationEngine: ObservableObject {
     }
 
     nonisolated static let minimumConfidenceThreshold: Double = 0.70
-    nonisolated static let manualMoveThresholdPoints: CGFloat = 45.0
-    nonisolated static let syntheticMoveGraceDuration: Duration = .milliseconds(150)
+    nonisolated static let manualMoveThresholdPoints: CGFloat = 65.0
+    nonisolated static let syntheticMoveGraceDuration: Duration = .milliseconds(400)
     nonisolated static let postAnswerWaitDuration: Duration = .milliseconds(350)
     nonisolated static let multiSelectStaggerDuration: Duration = .milliseconds(180)
     nonisolated static let pageTurnPollInterval: Duration = .milliseconds(150)
@@ -319,6 +373,7 @@ final class AutomationEngine: ObservableObject {
             graceUntil: nil,
             expectedCursorPoint: AccessibilityHelper.currentMouseLocationQuartz()
         )
+        killSwitch.isEnabled = appState.pauseOnMouseMove
 
         if isResuming && stateMachine.state == .paused {
             stateMachine.resumeSession()
@@ -949,7 +1004,7 @@ final class AutomationEngine: ObservableObject {
                 appState.isAutomationPaused = true
                 appState.pausedReason = "Paused (Manual Move)"
                 appState.statusMessage = "Paused (Manual Move)"
-                DiagnosticLog.shared.record("Paused (Manual Move > 45pt)")
+                DiagnosticLog.shared.record("Paused (Manual Move > \(Int(Self.manualMoveThresholdPoints))pt on 2 polls)")
                 return
             } catch AutomationAbort.cancelled, is CancellationError {
                 return
@@ -1014,6 +1069,16 @@ final class AutomationEngine: ObservableObject {
     func withSyntheticPointerWindow(
         _ operation: () async throws -> Void
     ) async throws {
+        try await withSyntheticPointerAction(graceMs: 400, operation)
+    }
+
+    /// Wraps every synthetic pointer operation (clicks, hover warps, scroll-wheel ticks, cursor restore).
+    /// Manual-move detection is off inside it and for `graceMs` after the outermost one ends; on exit the
+    /// baseline is re-set to the cursor's actual position so the synthetic jump never reads as a user move.
+    func withSyntheticPointerAction(
+        graceMs: Int = 400,
+        _ operation: () async throws -> Void
+    ) async throws {
         try checkPauseAndMouseMove()
         let savedCursor = AccessibilityHelper.currentMouseLocationQuartz()
         killSwitch.beginSyntheticWindow()
@@ -1022,12 +1087,18 @@ final class AutomationEngine: ObservableObject {
         do {
             try await operation()
             try await restoreSyntheticCursor(to: savedCursor)
-            killSwitch.endSyntheticWindow(restoredCursor: savedCursor ?? AccessibilityHelper.currentMouseLocationQuartz())
+            killSwitch.endSyntheticWindow(
+                restoredCursor: AccessibilityHelper.currentMouseLocationQuartz() ?? savedCursor,
+                graceDuration: .milliseconds(graceMs)
+            )
         } catch {
             if let savedCursor {
                 AccessibilityHelper.restoreCursor(to: savedCursor)
             }
-            killSwitch.endSyntheticWindow(restoredCursor: savedCursor ?? AccessibilityHelper.currentMouseLocationQuartz())
+            killSwitch.endSyntheticWindow(
+                restoredCursor: AccessibilityHelper.currentMouseLocationQuartz() ?? savedCursor,
+                graceDuration: .milliseconds(graceMs)
+            )
             throw error
         }
     }
@@ -1442,7 +1513,7 @@ final class AutomationEngine: ObservableObject {
     private func restoreSyntheticCursor(to savedCursor: CGPoint?) async throws {
         guard let savedCursor else { return }
         AccessibilityHelper.restoreCursor(to: savedCursor)
-        try await Task.sleep(for: .milliseconds(20))
+        try await Task.sleep(for: .milliseconds(40))
     }
 
     // MARK: - Capture, Page Settle & Dual-Signal Page-Turn Detection
@@ -1767,7 +1838,8 @@ final class AutomationEngine: ObservableObject {
         if pauseRequested {
             throw AutomationAbort.userPaused
         }
-        if killSwitch.shouldAbort(currentCursor: AccessibilityHelper.currentMouseLocationQuartz()) {
+        killSwitch.isEnabled = UserDefaults.standard.object(forKey: AppState.DefaultsKey.pauseOnMouseMove) as? Bool ?? true
+        if killSwitch.evaluate(currentCursor: AccessibilityHelper.currentMouseLocationQuartz()) {
             throw AutomationAbort.manualMouseMove
         }
     }

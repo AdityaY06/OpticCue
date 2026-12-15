@@ -311,10 +311,12 @@ enum NavCalibrator {
             primaryDisplayHeight: target.primaryDisplayHeight
         )
         let tokens = try await recognizeNavigationTokens(in: captured.cgImage)
+        let circles = detectQuestionCircles(in: captured.cgImage, tokens: tokens)
         let rawPlan = buildNavPlan(
             from: tokens,
             quartzNavRect: quartzNavRect,
-            totalQuestionsHint: manualTotalQuestions ?? questionFrameProgress?.totalQuestions
+            totalQuestionsHint: manualTotalQuestions ?? questionFrameProgress?.totalQuestions,
+            circles: circles
         )
         let resolvedTotal = resolveTotalQuestions(
             manualOverride: manualTotalQuestions,
@@ -347,8 +349,45 @@ enum NavCalibrator {
         return buildNavPlan(
             from: tokens,
             quartzNavRect: quartzNavRect,
-            totalQuestionsHint: manualTotalQuestions
+            totalQuestionsHint: manualTotalQuestions,
+            circles: detectQuestionCircles(in: captured.cgImage, tokens: tokens)
         )
+    }
+
+    /// Visual question buttons (numbered or ticked ✓), excluding chrome text such as section labels,
+    /// `3/3` counters, Mark for review, Finish and the prev / next arrows.
+    nonisolated static func detectQuestionCircles(in image: CGImage, tokens: [DetectedToken]) -> [NavCircleDetector.Circle] {
+        let chrome = tokens.filter { isChromeToken($0.text) }.map {
+            CoordinateMapper.topLeftNormalizedRect(fromVisionNormalizedRect: $0.visionBox).insetBy(dx: -0.004, dy: -0.04)
+        }
+        return NavCircleDetector.detect(in: image, excluding: chrome)
+    }
+
+    /// Text that is never a question button. Single glyphs (a digit, or a ✓ read as "v") are kept, except arrows.
+    nonisolated static func isChromeToken(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isArrowNextSymbol(trimmed) || ["<", "‹", "«", "←", "|<", "<<"].contains(trimmed) { return true }
+        if trimmed.contains("/") || trimmed.contains(":") { return true }
+        if isExplicitNextLabel(trimmed) || matchDestructiveKeyword(in: trimmed) != nil { return true }
+        let letters = trimmed.unicodeScalars.filter { CharacterSet.letters.contains($0) }.count
+        return letters >= 2
+    }
+
+    /// Section labels in a combined NavFrame ("WEB DEV", "CODING", "QUIZ", "PRACTICE · 3").
+    nonisolated static let sectionLabels: Set<String> = [
+        "practice", "web dev", "webdev", "web", "dev", "coding", "code", "quiz", "mcq", "dsa", "section",
+        "assessment", "aptitude", "technical", "part", "module", "exercise", "exercises", "test"
+    ]
+
+    /// `PRACTICE · 3` / `QUIZ: 5` as one token → 3 / 5 (the number of questions in that section).
+    nonisolated static func parseSectionCount(_ raw: String) -> Int? {
+        let lower = raw.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let labels = sectionLabels.sorted { $0.count > $1.count }.map(NSRegularExpression.escapedPattern(for:)).joined(separator: "|")
+        let pattern = "^(?:\(labels))\\s*[·•:\\-–(\\[]\\s*(\\d{1,3})\\s*[)\\]]?$"
+        guard let groups = firstRegexMatchGroups(pattern: pattern, in: lower), let count = Int(groups[0]), (1...500).contains(count) else {
+            return nil
+        }
+        return count
     }
 
     /// Resolution priority:
@@ -367,11 +406,12 @@ enum NavCalibrator {
         if let questionFrameTotal, questionFrameTotal > 0 {
             return questionFrameTotal
         }
-        if let navBarMax = navPlan.numberedBarMaxQuestion, navBarMax > 0 {
-            return navBarMax
-        }
+        // An explicit count in the NavFrame (`PRACTICE · 3`, `< 2/19 >`, the N of `3/3`) beats counting buttons.
         if let navProgress = navPlan.inferredProgressTotal, navProgress > 0 {
             return navProgress
+        }
+        if let navBarMax = navPlan.numberedBarMaxQuestion, navBarMax > 0 {
+            return navBarMax
         }
         return nil
     }
@@ -380,7 +420,8 @@ enum NavCalibrator {
         from tokens: [DetectedToken],
         quartzNavRect: CGRect,
         totalQuestionsHint: Int? = nil,
-        calibratedAt: Date = Date()
+        calibratedAt: Date = Date(),
+        circles: [NavCircleDetector.Circle] = []
     ) -> NavPlan {
         let navCenter = AccessibilityHelper.quartzScreenPoint(
             forNormalizedTopLeftRect: CGRect(x: 0, y: 0, width: 1, height: 1),
@@ -392,14 +433,55 @@ enum NavCalibrator {
         var fallbackArrowPoint: CGPoint?
         var inferredProgressTotal: Int?
 
-        for token in tokens {
+        // Section counts ("PRACTICE · 3", "WEB DEV · 2") add up to the total; they are never question buttons.
+        var sectionTotal = 0
+        var digitAnchors: [(number: Int, point: CGPoint)] = []
+        let ordered = tokens.sorted { $0.visionBox.minX < $1.visionBox.minX }
+        let topLeftBoxes = ordered.map { CoordinateMapper.topLeftNormalizedRect(fromVisionNormalizedRect: $0.visionBox) }
+        func insideCircle(_ box: CGRect) -> Bool {
+            let point = CGPoint(x: box.midX, y: box.midY)
+            return circles.contains { $0.rect.insetBy(dx: -0.004, dy: -0.02).contains(point) }
+        }
+        var sectionCountIndices = Set<Int>()
+        for (index, token) in ordered.enumerated() {
             let trimmed = token.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
+            if let count = parseSectionCount(trimmed) {
+                sectionTotal += count
+                sectionCountIndices.insert(index)
+                continue
+            }
+            guard let number = parseQuestionNumberToken(trimmed) else { continue }
+            if insideCircle(topLeftBoxes[index]) {
+                digitAnchors.append((number, CGPoint(x: topLeftBoxes[index].midX, y: topLeftBoxes[index].midY)))
+                continue
+            }
+            // "PRACTICE" "·" "3" split into tokens: a number right after a bullet / section label on the same row.
+            guard index > 0 else { continue }
+            let previous = ordered[index - 1].text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let sameRow = abs(topLeftBoxes[index - 1].midY - topLeftBoxes[index].midY) < max(0.15, topLeftBoxes[index].height)
+            let afterBullet = ["·", "•", "-", "–", ":"].contains(previous)
+                && index > 1 && sectionLabels.contains(ordered[index - 2].text.lowercased().trimmingCharacters(in: .whitespaces))
+            let afterLabel = sectionLabels.contains(previous) && !circles.isEmpty
+            if sameRow && (afterBullet || afterLabel) {
+                sectionTotal += number
+                sectionCountIndices.insert(index)
+            }
+        }
+        if sectionTotal > 0 {
+            inferredProgressTotal = sectionTotal
+        }
+
+        for (index, token) in ordered.enumerated() {
+            let trimmed = token.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !sectionCountIndices.contains(index) else { continue }
 
             let screenPoint = screenCenter(ofVisionBox: token.visionBox, in: quartzNavRect)
 
+            // `X/N` counters give the total N only — `3/3` never means "nothing left to do".
             if let progressTotal = parseProgressTotal(from: trimmed) {
-                inferredProgressTotal = max(inferredProgressTotal ?? 0, progressTotal)
+                if sectionTotal == 0 {
+                    inferredProgressTotal = max(inferredProgressTotal ?? 0, progressTotal)
+                }
                 continue
             }
 
@@ -426,6 +508,8 @@ enum NavCalibrator {
             }
 
             if let questionNumber = parseQuestionNumberToken(trimmed) {
+                // With buttons found by shape, a digit outside every button is a label, not a question.
+                if circles.count >= 2 && !insideCircle(topLeftBoxes[index]) { continue }
                 candidateNumbers[questionNumber, default: []].append(screenPoint)
             }
         }
@@ -459,6 +543,33 @@ enum NavCalibrator {
         }
 
         let nextFallback = explicitNextPoint ?? fallbackArrowPoint
+
+        // Question buttons found by shape — numbered AND ticked ✓ — numbered left to right as 1…N.
+        if circles.count >= 2, circles.count >= Set(candidateNumbers.keys).count {
+            let slots = NavCircleDetector.slots(for: circles, digitAnchors: digitAnchors)
+            var coords: [Int: CGPoint] = [:]
+            for (number, circle) in slots {
+                coords[number] = CoordinateMapper.quartzPoint(normalized: circle.center, inQuartzFrame: quartzNavRect)
+            }
+            let ticked = max(0, circles.count - digitAnchors.count)
+            let explicitTotal = inferredProgressTotal
+            let resolvedTotal = explicitTotal ?? coords.keys.max()
+            let pitch: CGFloat? = circles.count >= 2
+                ? (circles.last!.center.x - circles.first!.center.x) / CGFloat(circles.count - 1) * quartzNavRect.width
+                : nil
+            return NavPlan(
+                mode: .numberedBar(coords: coords),
+                totalQuestions: resolvedTotal,
+                calibratedAt: calibratedAt,
+                detectedNumbers: coords.keys.sorted(),
+                barPitchDX: pitch,
+                navBounds: quartzNavRect,
+                fallbackNextPoint: nextFallback,
+                inferredProgressTotal: inferredProgressTotal,
+                setupHelperText: "✓ \(coords.count) question buttons detected" + (ticked > 0 ? " (\(ticked) answered ✓)" : ""),
+                isValidSetupFraming: true
+            )
+        }
 
         // Numbered bar calibration (requires >= 2 distinct numbered buttons so stray digits like "1" never misclassify).
         if rawDetectedNumbers.count >= 2,
@@ -1046,6 +1157,7 @@ enum NavCalibrator {
 
         let ignoredLabels: Set<String> = [
             "quiz", "assessment", "mark", "for", "review", "mark for review", "flag", "flagged",
+            "practice", "web dev", "web", "dev", "coding", "mcq", "dsa", "section", "aptitude", "technical",
             "prev", "previous", "back", "submit", "finish", "done", "skip", "save",
             "question", "questions", "nav", "menu", "of", "·", "•"
         ]

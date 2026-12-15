@@ -1663,6 +1663,8 @@ private struct SettingsView: View {
                 }
 
                 HStack {
+                    Toggle("Pause on Mouse Move", isOn: $appState.pauseOnMouseMove)
+                        .help("Pause the run when you move the mouse by hand (more than 65 pt). OpticCue's own clicks and scrolls never count. Esc and ⌘⇧K always stop a run.")
                     Toggle("Simulate Keystrokes (15–30ms)", isOn: $appState.simulateKeystrokes)
                     Spacer()
                     HelpTipButton(

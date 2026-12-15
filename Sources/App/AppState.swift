@@ -342,7 +342,7 @@ final class AppState: ObservableObject {
     nonisolated static let primarySlotID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
     nonisolated static let maxPoolSlots = 12
 
-    private enum DefaultsKey {
+    enum DefaultsKey {
         static let provider = "opticcue.provider"
         static let baseURL = "opticcue.baseURL"
         static let modelName = "opticcue.modelName"
@@ -375,6 +375,7 @@ final class AppState: ObservableObject {
         static let inputPinY = "opticcue.inputPinY"
         static let totalQuestionsOverride = "opticcue.totalQuestionsOverride"
         static let simulateKeystrokes = "opticcue.simulateKeystrokes"
+        static let pauseOnMouseMove = "opticcue.pauseOnMouseMove"
         static let allowSubmitClicks = "opticcue.allowSubmitClicks"
         static let didCompleteOnboarding = "opticcue.didCompleteOnboarding"
     }
@@ -472,6 +473,11 @@ final class AppState: ObservableObject {
             objectWillChange.send()
         }
     }
+    /// Pause a run when the mouse is moved by hand. Esc and ⌘⇧K always stop a run, whatever this says.
+    @AppStorage(DefaultsKey.pauseOnMouseMove) var pauseOnMouseMove: Bool = true {
+        willSet { objectWillChange.send() }
+    }
+
     @AppStorage(DefaultsKey.simulateKeystrokes) var simulateKeystrokes: Bool = false {
         willSet {
             objectWillChange.send()

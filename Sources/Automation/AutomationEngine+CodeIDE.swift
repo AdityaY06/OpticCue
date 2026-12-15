@@ -37,6 +37,9 @@ extension AutomationEngine {
 
     nonisolated static let descriptionTabSettle: Duration = .milliseconds(250)
     nonisolated static let tabSwitchSettle: Duration = .milliseconds(250)
+    /// Wait after Submit before checking whether the Results pane is showing.
+    nonisolated static let postSubmitDelay: Duration = .milliseconds(1500)
+    nonisolated static let resultsTabSettle: Duration = .milliseconds(400)
     nonisolated static let dsaRunTimeout: Duration = .seconds(6)
     nonisolated static let dsaSubmitTimeout: Duration = .seconds(8)
     nonisolated static let webSubmitTimeout: Duration = .seconds(8)
@@ -104,14 +107,17 @@ extension AutomationEngine {
         // 2. Read the whole problem statement, scrolling the description column if it overflows.
         appState.automationProgressText = "\(label) · Reading problem..."
         let frameRect = screen.quartzRect
-        let description = try await ScrollStitchCapture.captureFullDescription(
-            initialLines: screen.lines,
-            splitX: screen.classification.splitX,
-            frameQuartzRect: frameRect
-        ) { [unowned self] in
-            let frame = try await self.snapshot(context)
-            return (frame.lines, frame.hash)
-        }
+        // Hover warp, scroll ticks and the scroll-back all run inside the synthetic-pointer guard.
+        let description = try await withSyntheticPointerWindow(returning: {
+            try await ScrollStitchCapture.captureFullDescription(
+                initialLines: screen.lines,
+                splitX: screen.classification.splitX,
+                frameQuartzRect: frameRect
+            ) { [unowned self] in
+                let frame = try await self.snapshot(context)
+                return (frame.lines, frame.hash)
+            }
+        })
 
         // 3. Starter code: copy each editor exactly (indentation included) before replacing it.
         appState.automationProgressText = "\(label) · Reading starter code..."
@@ -249,9 +255,11 @@ extension AutomationEngine {
                 let report = ([evaluation.report.failureKind.map { "Verdict: \($0)" }, "Result: \(evaluation.percent.map { "\($0)%" } ?? evaluation.report.summary)"]
                     .compactMap { $0 } + failures).joined(separator: "\n")
                 let previous = solution.files
+                // The solver sees every tab as it is now: files it wrote plus untouched starter tabs.
+                let currentState = CodingSolver.currentFiles(starter: starterFiles, written: previous)
                 solution = try await CodingSolver.repair(
                     codingContext,
-                    current: previous,
+                    current: currentState,
                     failureReport: report,
                     attempt: repairs,
                     passedChecks: evaluation.passedChecks,
@@ -300,8 +308,10 @@ extension AutomationEngine {
         }
         let before = resultText(screen)
         try await guardedClick(screen.quartzCenter(of: submit), label: submit, frame: screen, allowRepeatable: appState.autoRunSelfHeal)
-        let text = try await waitForStableResult(changedFrom: before, timeout: Self.dsaSubmitTimeout, context: context)
+        let revealed = try await revealResultsAfterSubmit(context: context)
+        let text = try await waitForStableResult(changedFrom: revealed ? "" : before, timeout: Self.dsaSubmitTimeout, context: context)
         let evaluation = ResultEvaluator.evaluate(text)
+        CopilotEngine.shared.think("Results: \(ResultEvaluator.scoreLabel(evaluation))\(evaluation.isPerfect ? " ✓" : "")")
         guard !evaluation.isPerfect else { return SubmitAttempt(hadSubmit: true, evaluation: evaluation, failures: []) }
         let failures = try await stitchedFailures(context: context, fallbackText: text)
         // Re-evaluate over everything that was scrolled into view (a score may sit below the first viewport).
@@ -345,9 +355,29 @@ extension AutomationEngine {
         }
         let before = resultText(screen)
         try await guardedClick(screen.quartzCenter(of: submit), label: submit, frame: screen, allowRepeatable: context.appState.autoRunSelfHeal)
-        let text = try await waitForStableResult(changedFrom: before, timeout: Self.webSubmitTimeout, context: context)
+        let revealed = try await revealResultsAfterSubmit(context: context)
+        let text = try await waitForStableResult(changedFrom: revealed ? "" : before, timeout: Self.webSubmitTimeout, context: context)
         let evaluation = ResultEvaluator.evaluate(text)
         return (true, evaluation, evaluation.isPerfect ? [] : TestResultParser.failureLines(in: text))
+    }
+
+    /// 1.5 s after Submit: if no score / check list is visible (the left pane still shows Description or
+    /// Submits), clicks the Results tab and waits 400 ms. Returns true when it opened the tab.
+    func revealResultsAfterSubmit(context: CodingRunContext) async throws -> Bool {
+        try await Task.sleep(for: Self.postSubmitDelay)
+        try checkPauseAndMouseMove()
+        let screen = try await snapshot(context)
+        let tab = CodeIDECalibrator.resultsTab(in: screen.lines, splitX: screen.classification.splitX)
+        switch CodeIDECalibrator.postSubmitStep(visibleText: resultText(screen), resultsTabVisible: tab != nil) {
+        case .readResults, .keepWaiting:
+            return false
+        case .openResultsTab:
+            guard let tab else { return false }
+            CopilotEngine.shared.think("Opening the \(tab.text) tab to read the score")
+            try await guardedClick(screen.quartzCenter(of: tab), label: tab, frame: screen, allowRepeatable: false)
+            try await Task.sleep(for: Self.resultsTabSettle)
+            return true
+        }
     }
 
     /// Scroll-stitches the Results / Test Result pane top → bottom and returns every distinct failing check.

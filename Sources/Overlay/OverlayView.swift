@@ -627,7 +627,7 @@ private struct NavNumberTargetDot: View {
             .font(.system(size: compact ? 8 : 9, weight: .bold, design: .rounded))
             .foregroundStyle(.black)
             .frame(width: size, height: size)
-            .background(OverlayStyle.emeraldGreen.opacity(0.88), in: Circle())
+            .background(Color(red: 0.13, green: 0.83, blue: 0.93).opacity(0.92), in: Circle()) // cyan: a detected question target
             .overlay(
                 Circle()
                     .stroke(Color.white.opacity(0.9), lineWidth: 1)
