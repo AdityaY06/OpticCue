@@ -239,8 +239,20 @@ struct MenuBarContentView: View {
             }
             .ocAppear(3)
 
+            if appState.assistanceMode == .autoPilot {
+                AssistanceLevelPicker(copilot: CopilotEngine.shared, isLocked: isAutomationLive)
+                    .ocAppear(3)
+            }
+
             actionArea
                 .ocAppear(4)
+
+            AskOpticCueBar(copilot: CopilotEngine.shared) { question in
+                coordinator.askOpticCue(question)
+            } onOpen: {
+                coordinator.showCopilotDrawer()
+            }
+            .ocAppear(4)
 
             if licenseManager.tier == .free && !licenseManager.canCaptureToday {
                 HStack(spacing: 8) {
@@ -1083,5 +1095,75 @@ struct HelpTipButton: View {
                 .padding(10)
         }
         .help(text)
+    }
+}
+
+
+// MARK: - Copilot
+
+/// Hint & Tutor / Copilot Review / AutoPilot Agent for coding sandboxes, web editors and exercises.
+struct AssistanceLevelPicker: View {
+    @ObservedObject var copilot: CopilotEngine
+    var isLocked: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Picker("", selection: $copilot.level) {
+                ForEach(AssistanceLevel.allCases) { level in
+                    Label(level.displayName, systemImage: level.icon).tag(level)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .disabled(isLocked)
+            Text(copilot.level.detail)
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+/// One-line "Ask OpticCue" field; answers open in the Copilot drawer (⌘⇧A).
+struct AskOpticCueBar: View {
+    @ObservedObject var copilot: CopilotEngine
+    var onAsk: (String) -> Void
+    var onOpen: () -> Void
+    @State private var text = ""
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "sparkles")
+                .foregroundStyle(OC.violet)
+            TextField("Ask OpticCue about this exercise…", text: $text)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+                .onSubmit(submit)
+            if !copilot.cards.isEmpty {
+                Button(action: onOpen) {
+                    Label("\(copilot.cards.count)", systemImage: "exclamationmark.bubble.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(OC.amber)
+                }
+                .buttonStyle(.borderless)
+                .help("Open the Copilot drawer")
+            }
+            Button(action: submit) {
+                Image(systemName: "arrow.up.circle.fill")
+            }
+            .buttonStyle(.borderless)
+            .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Text("⌘⇧A")
+                .font(.system(size: 10).monospaced())
+                .foregroundStyle(.tertiary)
+        }
+        .ocCard(tint: OC.violet, padding: 8)
+    }
+
+    private func submit() {
+        let question = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !question.isEmpty else { return }
+        text = ""
+        onAsk(question)
     }
 }

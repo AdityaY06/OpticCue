@@ -483,6 +483,26 @@ struct RunHUDView: View {
             .shadow(color: OC.tint(for: appState.assistanceMode).opacity(0.25), radius: 10, y: 2)
             .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
 
+            // Live agent step ("Reading 18 checks... 5 failed → Patching styles.css → Re-submitting...").
+            if let thought = appState.agentThought, appState.isAutomationRunning || appState.isAutomationPaused {
+                HStack(spacing: 5) {
+                    Image(systemName: "sparkles")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(OC.tint(for: appState.assistanceMode))
+                    Text(thought)
+                        .font(.caption2.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .foregroundStyle(.white.opacity(0.9))
+                        .contentTransition(.opacity)
+                }
+                .frame(maxWidth: 560)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 3)
+                .background(Color.black.opacity(0.8), in: Capsule())
+                .animation(.easeOut(duration: 0.2), value: thought)
+            }
+
             if let alertText = activeAlertBanner {
                 Text(alertText)
                     .font(.caption2.weight(.semibold))

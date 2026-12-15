@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreImage
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -670,6 +671,23 @@ enum LLMClient {
     }
 
     // MARK: - Image Resizing & Encoding
+
+    /// A crisper copy for the vision model: a mild contrast + sharpness boost so thin fonts, subscripts and
+    /// grey option text survive JPEG compression. Returns the original if Core Image is unavailable.
+    nonisolated static func enhancedForReading(_ image: CGImage) -> CGImage {
+        let input = CIImage(cgImage: image)
+        guard let controls = CIFilter(name: "CIColorControls") else { return image }
+        controls.setValue(input, forKey: kCIInputImageKey)
+        controls.setValue(1.12, forKey: kCIInputContrastKey)
+        var output = controls.outputImage ?? input
+        if let sharpen = CIFilter(name: "CISharpenLuminance") {
+            sharpen.setValue(output, forKey: kCIInputImageKey)
+            sharpen.setValue(0.35, forKey: kCIInputSharpnessKey)
+            output = sharpen.outputImage ?? output
+        }
+        let context = CIContext(options: [.useSoftwareRenderer: false])
+        return context.createCGImage(output, from: input.extent) ?? image
+    }
 
     static func resizeAndEncodeJPEG(
         image: CGImage,

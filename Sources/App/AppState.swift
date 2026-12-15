@@ -355,7 +355,8 @@ final class AppState: ObservableObject {
         static let notifyOnAutomationEvents = "opticcue.notifyOnAutomationEvents"
         static let autoRunSelfHeal = "opticcue.autoRunSelfHeal"
         static let maxSelfHealRetries = "opticcue.maxSelfHealRetries"
-        static let skipCompletedQuestions = "opticcue.skipCompletedQuestions"
+        // v2: earlier builds could leave this on; it now starts OFF until the user turns it on.
+        static let skipCompletedQuestions = "opticcue.skipCompletedQuestions.v2"
         static let smartTaskRouting = "opticcue.smartTaskRouting"
         static let localModelName = "opticcue.localModelName"
         static let hybridMode = "opticcue.hybridMode"
@@ -527,10 +528,15 @@ final class AppState: ObservableObject {
     @AppStorage(DefaultsKey.autoRunSelfHeal) var autoRunSelfHeal: Bool = true {
         willSet { objectWillChange.send() }
     }
-    @AppStorage(DefaultsKey.maxSelfHealRetries) var maxSelfHealRetries: Int = 2 {
+    /// Repair attempts per exercise before AutoPilot pauses with the remaining failures.
+    nonisolated static let defaultMaxSelfHealRetries = 4
+    @AppStorage(DefaultsKey.maxSelfHealRetries) var maxSelfHealRetries: Int = AppState.defaultMaxSelfHealRetries {
         willSet { objectWillChange.send() }
     }
     /// Skip questions that already show a passing / saved state instead of re-solving them.
+    /// Latest AutoPilot agent step ("5 failed → Patching styles.css"), shown in the run HUD.
+    @Published var agentThought: String?
+
     @AppStorage(DefaultsKey.skipCompletedQuestions) var skipCompletedQuestions: Bool = false {
         willSet { objectWillChange.send() }
     }

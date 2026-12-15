@@ -8,7 +8,7 @@ enum AppBrand {
     static let githubURL = URL(string: "https://github.com/AdityaY06/OpticCue")!
 
     static var version: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.4.2"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.5.0"
     }
 }
 
@@ -106,6 +106,8 @@ final class AppCoordinator: ObservableObject {
     private var lastCaptureHotkeyAt: ContinuousClock.Instant?
     private var hasStarted = false
     private var permissionWatchTask: Task<Void, Never>?
+    private var copilotPanel: CopilotPanel?
+    private var copilotObserver: NSObjectProtocol?
     /// macOS applies a new Screen Recording grant only after OpticCue is reopened.
     @Published var screenRecordingNeedsRelaunch = false
 
@@ -140,8 +142,12 @@ final class AppCoordinator: ObservableObject {
             },
             onToggleFrames: { [weak self] in
                 self?.toggleFrames()
+            },
+            onAskOpticCue: { [weak self] in
+                self?.toggleCopilotDrawer()
             }
         )
+        configureCopilot()
 
         syncQuotaEngine()
 
@@ -523,6 +529,103 @@ final class AppCoordinator: ObservableObject {
         }
     }
 
+    // MARK: - Copilot
+
+    private func copilotRunContext(label: String) -> AutomationEngine.CodingRunContext? {
+        guard let target = overlayController?.captureTarget else { return nil }
+        return AutomationEngine.CodingRunContext(
+            target: target,
+            progressLabel: label,
+            appState: appState,
+            quotaEngine: quotaEngine,
+            slots: activeQuotaSlots(),
+            liveFrameBuffer: nil,
+            captureTargetProvider: { [weak self] in self?.overlayController?.captureTarget }
+        )
+    }
+
+    private func requireManualActionAllowed() throws -> AutomationEngine.CodingRunContext {
+        guard !appState.isAutomationRunning else { throw CodingWorkflowError("Pause AutoPilot first") }
+        guard appState.refreshAccessibilityPermission() else {
+            appState.accessibilityBannerVisible = true
+            throw CodingWorkflowError("Accessibility permission is needed to click or type")
+        }
+        guard let context = copilotRunContext(label: "Copilot") else {
+            throw CodingWorkflowError("Show the QuestionFrame over the exercise first")
+        }
+        return context
+    }
+
+    private func configureCopilot() {
+        let copilot = CopilotEngine.shared
+        copilot.configure(
+            appState: appState,
+            quotaEngine: quotaEngine,
+            slots: { [weak self] in self?.activeQuotaSlots() ?? [] },
+            capture: { [weak self] in self?.overlayController?.captureTarget },
+            actions: CopilotActions(
+                applyCode: { [weak self] files in
+                    guard let self else { return }
+                    let context = try self.requireManualActionAllowed()
+                    try await self.automationEngine.copilotApplyCode(files, context: context)
+                },
+                selectOptions: { [weak self] rects in
+                    guard let self else { return }
+                    let context = try self.requireManualActionAllowed()
+                    let quartz = AccessibilityHelper.quartzRect(fromAppKitRect: context.target.screenRect, primaryDisplayHeight: context.target.primaryDisplayHeight)
+                    try await self.automationEngine.copilotSelectOptions(rects, questionQuartzRect: quartz, allowSubmitClicks: self.appState.allowSubmitClicks)
+                },
+                resubmitWithFix: { [weak self] files in
+                    guard let self else { return "" }
+                    let context = try self.requireManualActionAllowed()
+                    return try await self.automationEngine.copilotResubmit(files, context: context)
+                },
+                resumeAgent: { [weak self] in
+                    guard let self else { return }
+                    if self.appState.isAutomationPaused {
+                        self.togglePauseResumeAutomation()
+                    } else if !self.appState.isAutomationRunning {
+                        self.captureQuestion()
+                    }
+                }
+            )
+        )
+        copilotObserver = NotificationCenter.default.addObserver(
+            forName: CopilotEngine.openDrawerNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.showCopilotDrawer() }
+        }
+    }
+
+    func showCopilotDrawer() {
+        if copilotPanel == nil {
+            copilotPanel = CopilotPanel(copilot: CopilotEngine.shared) { [weak self] in self?.hideCopilotDrawer() }
+        }
+        copilotPanel?.orderFrontRegardless()
+        CopilotEngine.shared.isDrawerOpen = true
+    }
+
+    func hideCopilotDrawer() {
+        copilotPanel?.orderOut(nil)
+        CopilotEngine.shared.isDrawerOpen = false
+    }
+
+    /// ⌘⇧A: open the drawer and focus the chat field, or close it.
+    func toggleCopilotDrawer() {
+        if copilotPanel?.isVisible == true {
+            hideCopilotDrawer()
+        } else {
+            showCopilotDrawer()
+            copilotPanel?.makeKey()
+        }
+    }
+
+    /// Asks a question from the popover's chat bar.
+    func askOpticCue(_ question: String) {
+        showCopilotDrawer()
+        CopilotEngine.shared.send(question)
+    }
+
     /// Stops anything running and removes every frame, header and HUD from the screen.
     func hideFrames() {
         stopAutomation(reason: "Frames hidden")
@@ -589,6 +692,19 @@ final class AppCoordinator: ObservableObject {
                 status: "Screen Recording permission required — open menu bar"
             )
             appState.screenRecordingBannerVisible = true
+            return
+        }
+
+        // Hint & Tutor and Copilot Review never drive the mouse / keyboard on their own: Run opens the
+        // Copilot drawer with a hint or a proposal instead.
+        let copilot = CopilotEngine.shared
+        if appState.assistanceMode.isAutoMode && !copilot.level.drivesInputAutomatically {
+            showCopilotDrawer()
+            switch copilot.level {
+            case .hintTutor: copilot.requestHint()
+            case .copilotReview: copilot.review()
+            case .autoPilotAgent: break
+            }
             return
         }
 
@@ -1480,7 +1596,7 @@ private struct SettingsView: View {
                 Stepper(
                     "Repair attempts per question: \(appState.maxSelfHealRetries)",
                     value: $appState.maxSelfHealRetries,
-                    in: 0...5
+                    in: 0...6
                 )
                 .disabled(!appState.autoRunSelfHeal)
                 HStack {
@@ -1866,6 +1982,7 @@ private struct SettingsView: View {
                 KeyboardShortcuts.Recorder("Capture Question:", name: .captureQuestion)
                 KeyboardShortcuts.Recorder("Clear Overlay:", name: .clearOverlay)
                 KeyboardShortcuts.Recorder("Show / Hide Frames:", name: .toggleFrames)
+                KeyboardShortcuts.Recorder("Ask OpticCue (Copilot):", name: .askOpticCue)
                 KeyboardShortcuts.Recorder("Pause / Resume:", name: .togglePauseAutomation)
                 KeyboardShortcuts.Recorder("Stop Automation:", name: .stopAutomation)
             }

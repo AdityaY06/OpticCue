@@ -22,6 +22,8 @@ enum LLMRouter {
         let slots: [SlotCandidate]
         let hybridMode: AppState.HybridMode
         let localSlot: SlotCandidate?
+        /// A one-off instruction from the Copilot ("Retry With Hint"), added to the prompt.
+        var extraHint: String?
 
         init(
             assistanceMode: AppState.AssistanceMode,
@@ -85,6 +87,16 @@ enum LLMRouter {
         let answer_text: String?
         let line_ids: [Int]?
         let boxes_2d: [[Int]]?
+        // Two-step reasoning (v2.5): stem analysis, a verdict per option, then the selection.
+        let stem_analysis: String?
+        let option_analysis: [OptionAnalysisPayload]?
+        let selected_labels: [String]?
+        let selected_texts: [String]?
+    }
+
+    struct OptionAnalysisPayload: Decodable, Sendable {
+        let label: String?
+        let verdict: String?
     }
 
     private struct ParsedCompletion: Sendable {
@@ -198,8 +210,15 @@ enum LLMRouter {
     You receive a crisp screenshot of the question area and/or numbered OCR rows extracted from it.
     Inspect BOTH the visual screenshot (for code indentation, symbols, math notation, diagrams, tables, and option layout) AND the extracted OCR rows (for exact option text and row IDs).
 
-    Return ONLY valid JSON matching this schema (write "reasoning" FIRST before selecting "answers"):
+    Work in two steps and return ONLY valid JSON matching this schema:
+    Step 1 — "stem_analysis": restate exactly what the QUESTION asks. Flag negations (NOT / EXCEPT / FALSE / LEAST),
+    multi-select cues ("choose all that apply"), and trace any code or arithmetic step by step.
+    Step 2 — "option_analysis": judge EVERY visible option (A, B, C, D…) in a few words each, then select.
     {
+      "stem_analysis": "Asks which statement is NOT true (negation). Single answer.",
+      "option_analysis": [{"label": "A", "verdict": "true — stack is LIFO"}, {"label": "B", "verdict": "FALSE — queue is FIFO, not LIFO"}],
+      "selected_labels": ["B"],
+      "selected_texts": ["A queue is LIFO"],
       "reasoning": "Concise 1-2 sentence verification of the logic, code, or math before selecting.",
       "answers": [
         {"label": "B", "text": "Runtime error", "row_id": 3, "box_2d": [420, 80, 490, 920]}
@@ -214,7 +233,10 @@ enum LLMRouter {
     }
 
     Rules:
-    - Always compute and write "reasoning" first (1-2 crisp sentences verifying your solution).
+    - Always fill "stem_analysis" and "option_analysis" before "selected_labels" / "answers"; with a negation, select the option that is NOT true.
+    - "selected_labels" / "selected_texts" and "answers" must name the same option(s); copy option text exactly as shown under OPTIONS.
+    - "confidence": your honest probability (0..1) that the selection is right; use < 0.75 when two options seem plausible.
+    - Always compute and write "reasoning" (1-2 crisp sentences verifying your solution).
     - Single-select MCQ: set "is_multi_select": false, "mode": "mcq_single", and include 1 item in "answers".
     - Multi-select MCQ ("Choose all that apply", "Select all", checkboxes): set "is_multi_select": true, "mode": "mcq_multi", and include EVERY correct choice in "answers".
     - For each item in "answers": set "label" to the option letter/number (e.g. "A", "B", "1") or "" if unbadged, "text" to the exact option text from the screen, "row_id" to the matching [id] from OCR rows (or null), and "box_2d" to [ymin, xmin, ymax, xmax] (0..1000 top-left) when a screenshot is attached.
@@ -230,7 +252,7 @@ enum LLMRouter {
         let base: Int
         switch assistanceMode {
         case .highlighter, .autoMCQ:
-            base = 768
+            base = 1280
         case .autoInput, .autoPilot:
             base = 1536
         }
@@ -414,6 +436,10 @@ enum LLMRouter {
                 mode: cached.mode,
                 wasCacheHit: true
             )
+        }
+
+        if let hint = config.extraHint?.trimmingCharacters(in: .whitespacesAndNewlines), !hint.isEmpty {
+            prepared = prepared.withVerificationHint("User hint for this question: \(hint)")
         }
 
         // Local RAG: ground the prompt in the user's own PDF / Markdown notes when relevant.
@@ -739,6 +765,23 @@ enum LLMRouter {
                     ) {
                         result = verified
                     }
+                } else if result.confidence < secondOpinionThreshold,
+                          !isLocalModelSlot(slot),
+                          let stronger = strongerSecondOpinionSlot(than: model, among: config.slots) {
+                    // Unsure answer and a stronger healthy model exists: get a second opinion before anything is clicked.
+                    if let verified = await runLowConfidenceVerificationPass(
+                        initialResult: result,
+                        slot: stronger,
+                        primaryModel: "",
+                        nextSlots: [],
+                        prepared: prepared,
+                        config: config,
+                        quotaEngine: quotaEngine,
+                        onStatusUpdate: onStatusUpdate,
+                        forcedModel: stronger.modelName
+                    ) {
+                        result = verified
+                    }
                 }
 
                 await finalizeQuotaAndCache(
@@ -919,6 +962,24 @@ enum LLMRouter {
         throw lastError ?? LLMClient.LLMError.invalidResponse("All API waterfall slots failed")
     }
 
+    /// Answers below this confidence get a second opinion from a stronger model, when one is available.
+    nonisolated static let secondOpinionThreshold = 0.78
+
+    private nonisolated static func isLocalModelSlot(_ slot: SlotCandidate) -> Bool {
+        guard let url = URL(string: slot.baseURL) else { return false }
+        return isLocalHostURL(url)
+    }
+
+    /// The healthy, keyed cloud slot whose model ranks above `model` for reasoning, if any.
+    nonisolated static func strongerSecondOpinionSlot(than model: String, among slots: [SlotCandidate]) -> SlotCandidate? {
+        let current = TaskModelRouter.codingScore(model)
+        return slots
+            .filter { $0.isEnabled && !$0.apiKey.isEmpty && !isLocalModelSlot($0) && $0.modelName != model }
+            .filter { ModelHealthStore.shared.isUsable($0) }
+            .filter { TaskModelRouter.codingScore($0.modelName) > current }
+            .max { TaskModelRouter.codingScore($0.modelName) < TaskModelRouter.codingScore($1.modelName) }
+    }
+
     private static func runLowConfidenceVerificationPass(
         initialResult: LLMClient.GroundingResult,
         slot: SlotCandidate,
@@ -927,7 +988,8 @@ enum LLMRouter {
         prepared: PreparedPromptInput,
         config: RouteRequestConfig,
         quotaEngine: QuotaEngine,
-        onStatusUpdate: LLMClient.StatusHandler?
+        onStatusUpdate: LLMClient.StatusHandler?,
+        forcedModel: String? = nil
     ) async -> LLMClient.GroundingResult? {
         let verificationHint = "Verification pass: an earlier pass had low confidence and proposed [\(initialResult.optionsSummary ?? "none")] (\(initialResult.reasoning ?? "")). Carefully re-check the screenshot and OCR rows and return your definitive JSON."
         let verifyPrepared = prepared.withVerificationHint(verificationHint)
@@ -935,7 +997,10 @@ enum LLMRouter {
         let verifySlot: SlotCandidate
         let verifyModel: String
         let fb = slot.fallbackModelName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !fb.isEmpty && fb != primaryModel {
+        if let forcedModel, !forcedModel.isEmpty {
+            verifySlot = slot
+            verifyModel = forcedModel
+        } else if !fb.isEmpty && fb != primaryModel {
             verifySlot = slot
             verifyModel = fb
         } else if let backup = nextSlots.first(where: { !$0.modelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
@@ -1109,7 +1174,7 @@ enum LLMRouter {
 
     private static func encodeVisionJPEG(image: CGImage) async throws -> Data {
         try await Task.detached(priority: .userInitiated) {
-            try LLMClient.resizeAndEncodeJPEG(image: image, maxEdge: 1600, quality: 0.85)
+            try LLMClient.resizeAndEncodeJPEG(image: LLMClient.enhancedForReading(image), maxEdge: 1600, quality: 0.88)
         }.value
     }
 
@@ -1121,6 +1186,8 @@ enum LLMRouter {
         let formattedRows = VisionOCRService.formatPromptRows(rows)
         return """
         \(modeDirective)
+
+        \(structuredQuestionBlock(rows: rows))
 
         Detected OCR rows (top to bottom):
         \(formattedRows)
@@ -1142,11 +1209,25 @@ enum LLMRouter {
         return """
         \(modeDirective)
 
+        \(structuredQuestionBlock(rows: rows))
+
         Use BOTH the attached high-resolution screenshot (verify code syntax, subscripts, symbols, and diagrams) AND the detected OCR rows below (use row_id, label, and exact text):
 
         Detected OCR rows (top to bottom):
         \(formattedRows)
         """
+    }
+
+    /// Splits the OCR rows into a clean QUESTION block and an OPTIONS block (rows from the first labelled
+    /// option on). Falls back to QUESTION only when no option label is visible.
+    nonisolated static func structuredQuestionBlock(rows: [OCRVisualRow]) -> String {
+        let texts = rows.map { $0.fullText.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        let firstOption = texts.firstIndex { OptionRowGrounding.optionLabel(of: $0) != nil || ScreenTaskClassifier.isOptionLabelLine($0) }
+        guard let firstOption, firstOption > 0 else {
+            return "QUESTION:\n" + texts.joined(separator: "\n")
+        }
+        let stem = texts[..<firstOption].filter { AutomationEngine.questionHeaderNumber(in: $0) == nil }
+        return "QUESTION:\n" + stem.joined(separator: "\n") + "\n\nOPTIONS:\n" + texts[firstOption...].joined(separator: "\n")
     }
 
     private nonisolated static func directiveHeader(for assistanceMode: AppState.AssistanceMode) -> String {
@@ -1265,6 +1346,9 @@ enum LLMRouter {
                 fullRowHighlight: fullRowHighlight
             )
         }
+        if resolvedMode != .textInput, !ocrLines.isEmpty {
+            finalRects = optionRowGrounded(rects: finalRects, choices: answerChoices, ocrLines: ocrLines)
+        }
 
         var selectedOptions = grounded.displayOptions
         if selectedOptions.isEmpty {
@@ -1304,6 +1388,22 @@ enum LLMRouter {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         return parsedResult
+    }
+
+    /// Strict option-row grounding: match the chosen labels + texts against the option rows found BELOW the
+    /// question stem, and never return a rect inside the stem. Falls back to the model's own rects (minus any
+    /// that sit in the stem) when the rows can't be read.
+    nonisolated static func optionRowGrounded(rects: [CGRect], choices: [LLMClient.AnswerChoice], ocrLines: [OCRLine]) -> [CGRect] {
+        let lines = ocrLines.map(ScreenLine.init)
+        let rows = OptionRowGrounding.optionRows(in: lines)
+        if rows.count >= 2 {
+            let matches = OptionRowGrounding.match(labels: choices.map(\.label), texts: choices.map(\.text), rows: rows)
+            if !matches.isEmpty {
+                return matches.map { OptionRowGrounding.highlightRect(for: $0.row) }
+            }
+        }
+        guard let boundary = OptionRowGrounding.stemBoundary(in: lines) else { return rects }
+        return rects.filter { $0.midY >= boundary }
     }
 
     /// Turns a model's text answer into exactly what should be typed: drops ``` fences, wrapping quotes and
@@ -1389,6 +1489,17 @@ enum LLMRouter {
                     box2D: item.box_2d
                 )
             }
+        }
+
+        let labels = (payload.selected_labels ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let texts = (payload.selected_texts ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if !labels.isEmpty || !texts.isEmpty {
+            return (0..<max(labels.count, texts.count)).map { index in
+                LLMClient.AnswerChoice(
+                    label: index < labels.count ? labels[index] : "",
+                    text: index < texts.count ? texts[index] : ""
+                )
+            }.filter { !$0.label.isEmpty || !$0.text.isEmpty }
         }
 
         let legacyOptions = (payload.selected_options ?? [])
@@ -1690,6 +1801,18 @@ enum LLMRouter {
         [
             "type": "OBJECT",
             "properties": [
+                "stem_analysis": ["type": "STRING"],
+                "option_analysis": [
+                    "type": "ARRAY",
+                    "items": [
+                        "type": "OBJECT",
+                        "properties": ["label": ["type": "STRING"], "verdict": ["type": "STRING"]],
+                        "required": ["label", "verdict"]
+                    ],
+                    "nullable": true
+                ],
+                "selected_labels": ["type": "ARRAY", "items": ["type": "STRING"]],
+                "selected_texts": ["type": "ARRAY", "items": ["type": "STRING"]],
                 "reasoning": [
                     "type": "STRING"
                 ],
@@ -1738,7 +1861,11 @@ enum LLMRouter {
                     "type": "NUMBER"
                 ]
             ],
-            "required": ["reasoning", "answers", "is_multi_select", "confidence"]
+            "required": ["stem_analysis", "selected_labels", "reasoning", "answers", "is_multi_select", "confidence"],
+            "propertyOrdering": [
+                "stem_analysis", "option_analysis", "selected_labels", "selected_texts", "reasoning", "answers",
+                "is_multi_select", "mode", "input_text", "input_answer", "citations", "input_box_2d", "confidence"
+            ]
         ]
     }
 
@@ -2256,6 +2383,8 @@ extension LLMRouter {
     ) async throws -> LLMClient.GroundingResult {
         await onStatusUpdate?(passages.isEmpty ? "Smart Fusion: on-device + API..." : "Smart Fusion: notes + on-device + API...")
         let hasNotes = !passages.isEmpty
+        // Code, math, negation, multi-select and multi-step questions are left to the strongest cloud model.
+        let hardQuestion = QuestionComplexity.requiresStrongModel(prepared.visualRows.map(\.fullText).joined(separator: "\n"))
         return try await withThrowingTaskGroup(of: FusionOutcome.self) { group in
             group.addTask {
                 do {
@@ -2293,7 +2422,7 @@ extension LLMRouter {
                 // Local finished first and the notes back it: answer now, skip waiting for the network.
                 if case .success(let local)? = localResult, apiResult == nil {
                     let support = evidenceSupport(of: local, passages: passages)
-                    if FusionPolicy.acceptLocalEarly(localConfidence: local.confidence, support: support, hasNotes: hasNotes) {
+                    if FusionPolicy.acceptLocalEarly(localConfidence: local.confidence, support: support, hasNotes: hasNotes, hardQuestion: hardQuestion) {
                         group.cancelAll()
                         return annotate(local, notice: "On-device answer confirmed by your notes", confidence: min(1, local.confidence + 0.05))
                     }
@@ -2307,11 +2436,12 @@ extension LLMRouter {
                             apiSupport: evidenceSupport(of: api, passages: passages),
                             localConfidence: local.confidence,
                             localSupport: evidenceSupport(of: local, passages: passages),
-                            agree: answersAgree(api, local)
+                            agree: answersAgree(api, local),
+                            hardQuestion: hardQuestion
                         )
                         return annotate(decision.pick == .api ? api : local, notice: decision.note, confidence: decision.confidence)
                     }
-                    if localResult != nil || FusionPolicy.acceptAPIEarly(apiConfidence: api.confidence) {
+                    if localResult != nil || hardQuestion || FusionPolicy.acceptAPIEarly(apiConfidence: api.confidence) {
                         group.cancelAll()
                         return checkedAgainstNotes(api, passages: passages)
                     }

@@ -7,6 +7,15 @@
 
 Native macOS menu-bar vision overlay built with **Swift 6**, **ScreenCaptureKit**, **Apple Vision OCR**, and multi-provider LLM grounding (Gemini, Groq, OpenRouter, Mistral, Anthropic, any OpenAI-compatible endpoint, and on-device Gemma via Ollama).
 
+## What's New in v2.5.0
+
+- **No more skipped questions.** Before moving on, OpticCue records the question number and text on screen, then waits for exactly one page turn (a new question number, or clearly different question text). Retries happen only after a fresh look shows the page really did not change. If the page jumps two questions ahead, OpticCue steps back with the numbered question bar or pauses and tells you. The next question is always the number on screen + 1.
+- **Answers land on the right option.** Clicks now go inside the matched option row below the question (matched by letter and text, tolerant of OCR typos), and OpticCue checks that the selection actually registered before continuing. "Skip completed questions" is now off by default and only reacts to an explicit "answer saved" message.
+- **More accurate multiple-choice answers.** Harder questions (NOT / EXCEPT, choose-all, code output, maths, multi-step) always go to your strongest model instead of the on-device one. The model now analyses the question and every option before picking, receives a sharper screenshot plus the question and options as text, and gets a second opinion from a stronger model when it is unsure.
+- **Coding exercises finish at 100%.** When an exercise has its own Submit / Check button, OpticCue submits, reads the whole results panel (scrolling through it), and only moves on at a 100% score. Otherwise it fixes exactly the failing checks — keeping the passing ones — re-enters only the files it changed, and re-submits (up to 4 times by default). If it still isn't 100%, or the same checks keep failing, it pauses on that exercise and lists what is still failing.
+- **Safer editor typing.** Modifier keys are always released after a shortcut, the editor is focused on an empty spot, and any "References" / peek popup is closed (Esc×2) before code is replaced.
+- **New: Copilot and "Ask OpticCue" (⌘⇧A).** Pick how much OpticCue does in AutoPilot: **Hint & Tutor** (progressive hints, never clicks or types), **Copilot Review** (proposes the answer or a code diff; you press *Select Option* / *Apply to Editor*), or **AutoPilot Agent** (does everything and narrates each step in the run HUD). The drawer's chat knows the exercise on screen, your current code, the last failing checks and your notes. When AutoPilot pauses, a card explains why with **Apply & Re-Submit**, **Try Stronger Model** and **Retry With Hint**.
+
 ## What's New in v2.4.2
 
 - **Permissions now survive upgrades.** Builds are signed with a fixed certificate, so macOS recognises each new version as the same app and keeps your Screen Recording and Accessibility grants. (After upgrading to 2.4.2 you grant them one last time.)

@@ -74,6 +74,12 @@ enum NavCalibrator {
             )
         }
 
+        /// The numbered-button coordinate for one question, when the NavFrame is a numbered palette.
+        func numberedPoint(for question: Int) -> CGPoint? {
+            if case .numberedBar(let coords) = mode { return coords[question] }
+            return nil
+        }
+
         func resolveTarget(forNextQuestion nextQuestion: Int) -> ResolvedTarget? {
             switch mode {
             case .numberedBar(let coords):

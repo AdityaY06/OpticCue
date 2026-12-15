@@ -54,8 +54,10 @@ enum FusionPolicy {
     nonisolated static let localGraceSeconds = 2.5
 
     /// A fast local answer is trusted on its own only when the user's notes back it up.
-    nonisolated static func acceptLocalEarly(localConfidence: Double, support: Double, hasNotes: Bool) -> Bool {
-        hasNotes && localConfidence >= localEarlyAcceptConfidence && support >= localEarlyAcceptSupport
+    /// Never for multi-step logic, code reading, math, negation or multi-select questions: those always wait
+    /// for the cloud model (On-device only mode is the one exception and does not use this path).
+    nonisolated static func acceptLocalEarly(localConfidence: Double, support: Double, hasNotes: Bool, hardQuestion: Bool = false) -> Bool {
+        !hardQuestion && hasNotes && localConfidence >= localEarlyAcceptConfidence && support >= localEarlyAcceptSupport
     }
 
     nonisolated static func acceptAPIEarly(apiConfidence: Double) -> Bool {
@@ -69,7 +71,8 @@ enum FusionPolicy {
         apiSupport: Double,
         localConfidence: Double,
         localSupport: Double,
-        agree: Bool
+        agree: Bool,
+        hardQuestion: Bool = false
     ) -> (pick: Pick, confidence: Double, note: String) {
         if agree {
             let boosted = min(1, max(apiConfidence, localConfidence) + 0.1 + (max(apiSupport, localSupport) >= 0.6 ? 0.05 : 0))
@@ -77,7 +80,7 @@ enum FusionPolicy {
         }
         let apiScore = apiConfidence + evidenceWeight * apiSupport
         let localScore = localConfidence + evidenceWeight * localSupport
-        if localScore > apiScore + 0.15 && localSupport > apiSupport {
+        if !hardQuestion && localScore > apiScore + 0.15 && localSupport > apiSupport {
             return (.local, min(localConfidence, 0.8), "Models disagreed — your notes back the on-device answer")
         }
         return (.api, min(apiConfidence, 0.75), "Models disagreed — kept API answer")
@@ -89,5 +92,49 @@ enum FusionPolicy {
         if support >= 0.8 { return min(1, confidence + 0.07) }
         if support >= 0.6 { return min(1, confidence + 0.03) }
         return confidence
+    }
+}
+
+/// Spots questions a small on-device model tends to get wrong, so Smart Fusion waits for the cloud model.
+enum QuestionComplexity {
+    enum Flag: String, Sendable, CaseIterable {
+        case negation       // "Which is NOT…", "EXCEPT", "FALSE"
+        case multiSelect    // "Choose all that apply"
+        case codeReading    // code snippets, "output of", traces
+        case math           // arithmetic, formulas, "evaluate"
+        case multiStep      // "if… then", sequences of steps, comparisons
+    }
+
+    nonisolated static func flags(in text: String) -> Set<Flag> {
+        let lower = text.lowercased()
+        var flags = Set<Flag>()
+        func has(_ pattern: String, _ options: String.CompareOptions = [.regularExpression]) -> Bool {
+            lower.range(of: pattern, options: options) != nil
+        }
+        // Upper-case NOT / EXCEPT / FALSE in the original are strong cues; the phrases catch the rest.
+        if text.range(of: #"\b(NOT|EXCEPT|FALSE|INCORRECT|LEAST|NEVER)\b"#, options: .regularExpression) != nil
+            || has(#"\b(is|are|does|do|would|will|can)\s+not\b"#)
+            || has(#"\b(except|incorrect|false|untrue|least likely|not true|not correct)\b"#) {
+            flags.insert(.negation)
+        }
+        if has(#"(choose|select|mark|pick|tick)\s+(all|every|two|three|the correct ones)|all that apply|more than one|multiple (correct|answers)"#) {
+            flags.insert(.multiSelect)
+        }
+        if has(#"(output of|what (will|does) .* (print|return|output)|following (code|program|snippet)|time complexity|space complexity)"#)
+            || text.range(of: #"(\{|\};|=>|->|::|def |print\(|console\.log|System\.out|#include|return |for\s*\(|while\s*\()"#, options: .regularExpression) != nil {
+            flags.insert(.codeReading)
+        }
+        if has(#"\d\s*[\+\-\*/\^%×÷]\s*\d|\b(calculate|evaluate|compute|probability|derivative|integral|solve for|how many|percentage)\b"#) {
+            flags.insert(.math)
+        }
+        if has(#"\b(if .+ then|after .+ steps?|in what order|sequence of|first .+ then|assume|given that)\b"#) {
+            flags.insert(.multiStep)
+        }
+        return flags
+    }
+
+    /// True when only the strongest available model should answer (no early on-device acceptance).
+    nonisolated static func requiresStrongModel(_ text: String) -> Bool {
+        !flags(in: text).isEmpty
     }
 }

@@ -1,6 +1,6 @@
 import Foundation
 
-struct CodeFile: Sendable, Equatable {
+struct CodeFile: Sendable, Equatable, Codable {
     var filename: String
     var code: String
 }
@@ -71,7 +71,7 @@ enum CodingSolver {
         return sections.joined(separator: "\n\n")
     }
 
-    nonisolated static func buildRepairPrompt(_ context: CodingContext, current: [CodeFile], failureReport: String, attempt: Int) -> String {
+    nonisolated static func buildRepairPrompt(_ context: CodingContext, current: [CodeFile], failureReport: String, attempt: Int, passedChecks: [String] = []) -> String {
         var prompt = buildPrompt(CodingContext(
             task: context.task,
             language: context.language,
@@ -89,11 +89,13 @@ enum CodingSolver {
         </current_code>
 
         <failing_checks attempt="\(attempt)">
-        \(String(failureReport.prefix(3000)))
+        \(String(failureReport.prefix(6000)))
         </failing_checks>
-
-        The code above was submitted and these checks failed. Fix the root cause of every failing check while keeping
-        everything that already passes. Return the complete corrected file(s) in the same JSON format.
+        \(passedChecks.isEmpty ? "" : "\n<already_passing_checks>\n" + passedChecks.prefix(40).joined(separator: "\n") + "\n</already_passing_checks>\n")
+        The code above was submitted and EVERY check listed under failing_checks failed (the list was read from the
+        whole Results pane). Make a targeted, surgical fix for the root cause of each one. Do NOT break any check under
+        already_passing_checks and do not restyle or rename things the checks do not mention. Return the complete
+        corrected file(s) in the same JSON format; you may omit files you did not change.
         """
         return prompt
     }
@@ -189,11 +191,12 @@ enum CodingSolver {
         current: [CodeFile],
         failureReport: String,
         attempt: Int,
+        passedChecks: [String] = [],
         slots: [LLMRouter.SlotCandidate],
         quotaEngine: QuotaEngine,
         onStatusUpdate: LLMClient.StatusHandler?
     ) async throws -> CodeSolution {
-        let prompt = buildRepairPrompt(context, current: current, failureReport: failureReport, attempt: attempt)
+        let prompt = buildRepairPrompt(context, current: current, failureReport: failureReport, attempt: attempt, passedChecks: passedChecks)
         var solution = try await run(prompt: prompt, context: context, screenshotJPEG: nil, slots: slots, quotaEngine: quotaEngine, onStatusUpdate: onStatusUpdate)
         // A repair may return only the files it changed: keep the others as they were.
         if context.task == .webDevIDE {

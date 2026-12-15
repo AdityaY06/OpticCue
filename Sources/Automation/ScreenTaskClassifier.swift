@@ -224,7 +224,18 @@ enum ScreenTaskClassifier {
             if text.range(of: #"score\s*:?\s*100\s*/\s*100"#, options: .regularExpression) != nil { return true }
             return lines.contains { ["accepted", "all tests passed", "all test cases passed", "solved"].contains($0.key) }
         case .mcq, .singleInput:
-            return lines.contains { ["answer saved", "saved", "answered", "submitted"].contains($0.key) }
+            // Only an explicit saved-answer message counts. Single words like "Answered" / "Saved" are usually a
+            // palette legend ("Answered · Not answered · Marked"), present on every question.
+            if text.contains("not answered") || text.contains("unanswered") || text.contains("not visited") {
+                return false
+            }
+            let explicit = [
+                #"\byour answer (has been |was )?(saved|submitted|recorded)\b"#,
+                #"\b(answer|response) (has been |was )?(saved|submitted|recorded)\b"#,
+                #"\byou (have )?(already )?answered\b"#,
+                #"\balready (answered|submitted|attempted)\b"#,
+            ]
+            return explicit.contains { text.range(of: $0, options: .regularExpression) != nil }
         }
     }
 }

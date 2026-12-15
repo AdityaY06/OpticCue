@@ -98,6 +98,7 @@ enum AccessibilityHelper {
     }
 
     static func postLeftClick(at point: CGPoint) async throws {
+        releaseAllModifiers()
         CGWarpMouseCursorPosition(point)
         CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
 
@@ -108,6 +109,7 @@ enum AccessibilityHelper {
             mouseCursorPosition: point,
             mouseButton: .left
         ) {
+            move.flags = []
             move.post(tap: .cghidEventTap)
         }
         try await Task.sleep(for: .milliseconds(25))
@@ -119,6 +121,8 @@ enum AccessibilityHelper {
         ) {
             // Chromium/Electron drop clicks whose click state is 0.
             down.setIntegerValueField(.mouseEventClickState, value: 1)
+            // Never a ⌘/⌥/⇧-click, whatever the modifier state left by an earlier shortcut.
+            down.flags = []
             down.post(tap: .cghidEventTap)
         }
         // A 45ms press reads as a deliberate click to web frameworks that debounce very short presses.
@@ -130,6 +134,7 @@ enum AccessibilityHelper {
             mouseButton: .left
         ) {
             up.setIntegerValueField(.mouseEventClickState, value: 1)
+            up.flags = []
             up.post(tap: .cghidEventTap)
         }
         // Allow WindowServer to process leftMouseUp at `point` before any cursor restore warps away.
@@ -166,17 +171,87 @@ enum AccessibilityHelper {
         }
     }
 
+    // MARK: - Modifier hygiene (v2.5)
+    //
+    // A key-up posted with `.maskCommand` still set, through the shared HID event source, leaves the system
+    // believing ⌘ is held. The next synthetic click then arrives as ⌘-click — in Monaco / VS Code-style editors
+    // that is "Go to Definition" / the References peek widget. Every shortcut therefore presses the real
+    // modifier keys, releases them explicitly, and ends with a flags-cleared event; every mouse event is
+    // posted with empty flags.
+
+    /// Virtual key codes of the left-hand modifier keys for `flags`, in press order.
+    nonisolated static func modifierKeyCodes(for flags: CGEventFlags) -> [CGKeyCode] {
+        var codes: [CGKeyCode] = []
+        if flags.contains(.maskControl) { codes.append(0x3B) }
+        if flags.contains(.maskAlternate) { codes.append(0x3A) }
+        if flags.contains(.maskShift) { codes.append(0x38) }
+        if flags.contains(.maskCommand) { codes.append(0x37) }
+        return codes
+    }
+
+    /// One posted key event in a shortcut, kept pure so the press/release order is unit-testable.
+    struct KeyEventStep: Equatable, Sendable {
+        let keyCode: CGKeyCode
+        let keyDown: Bool
+        let flags: CGEventFlags.RawValue
+    }
+
+    /// Modifiers down (accumulating flags) → key down/up with flags → modifiers up in reverse order, each with
+    /// the flags still held after it, ending at empty flags.
+    nonisolated static func keyComboSequence(virtualKey: CGKeyCode, flags: CGEventFlags) -> [KeyEventStep] {
+        let modifierMasks: [(CGKeyCode, CGEventFlags)] = [(0x3B, .maskControl), (0x3A, .maskAlternate), (0x38, .maskShift), (0x37, .maskCommand)]
+            .filter { flags.contains($0.1) }
+        var steps: [KeyEventStep] = []
+        var held: CGEventFlags = []
+        for (code, mask) in modifierMasks {
+            held.insert(mask)
+            steps.append(KeyEventStep(keyCode: code, keyDown: true, flags: held.rawValue))
+        }
+        steps.append(KeyEventStep(keyCode: virtualKey, keyDown: true, flags: held.rawValue))
+        steps.append(KeyEventStep(keyCode: virtualKey, keyDown: false, flags: held.rawValue))
+        for (code, mask) in modifierMasks.reversed() {
+            held.remove(mask)
+            steps.append(KeyEventStep(keyCode: code, keyDown: false, flags: held.rawValue))
+        }
+        return steps
+    }
+
     static func postKeyCombo(virtualKey: CGKeyCode, flags: CGEventFlags = []) async throws {
         let source = CGEventSource(stateID: .hidSystemState)
-        if let down = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: true) {
-            down.flags = flags
-            down.post(tap: .cghidEventTap)
+        for step in keyComboSequence(virtualKey: virtualKey, flags: flags) {
+            if let event = CGEvent(keyboardEventSource: source, virtualKey: step.keyCode, keyDown: step.keyDown) {
+                event.flags = CGEventFlags(rawValue: step.flags)
+                event.post(tap: .cghidEventTap)
+            }
+            try await Task.sleep(for: .milliseconds(step.keyDown ? 10 : 8))
         }
-        try await Task.sleep(for: .milliseconds(12))
-        if let up = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: false) {
-            up.flags = flags
-            up.post(tap: .cghidEventTap)
+        if !flags.isEmpty {
+            releaseAllModifiers()
         }
+    }
+
+    /// Posts key-up for every modifier plus a flags-cleared event, so nothing stays "held" by our events.
+    static func releaseAllModifiers() {
+        let source = CGEventSource(stateID: .hidSystemState)
+        for code in modifierKeyCodes(for: [.maskCommand, .maskShift, .maskAlternate, .maskControl]) {
+            if let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false) {
+                up.flags = []
+                up.post(tap: .cghidEventTap)
+            }
+        }
+        if let cleared = CGEvent(source: source) {
+            cleared.type = .flagsChanged
+            cleared.flags = []
+            cleared.post(tap: .cghidEventTap)
+        }
+    }
+
+    /// Esc twice, 80 ms apart: closes Monaco's References peek, autocomplete and the inline find bar.
+    static func dismissEditorPopups() async throws {
+        try await postKeyCombo(virtualKey: 0x35)
+        try await Task.sleep(for: .milliseconds(80))
+        try await postKeyCombo(virtualKey: 0x35)
+        try await Task.sleep(for: .milliseconds(60))
     }
 
     static func postUnicodeCharacter(_ scalarString: String) async throws {

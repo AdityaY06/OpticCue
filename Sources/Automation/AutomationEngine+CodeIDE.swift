@@ -12,6 +12,13 @@ extension AutomationEngine {
         var solution: CodeSolution?
         var bestFraction: Double?
         var repairs: Int
+        /// True when a per-question Submit / Check button was found, so the 100% gate applies.
+        var gateApplies: Bool = false
+        /// Set when AutoPilot must stop on this exercise (not 100%, or no result to read).
+        var pauseReason: String?
+        /// Checks still failing when the run paused, for the Copilot drawer.
+        var remainingFailures: [String] = []
+        var percent: Int?
     }
 
     struct CodingRunContext {
@@ -28,7 +35,7 @@ extension AutomationEngine {
     nonisolated static let tabSwitchSettle: Duration = .milliseconds(300)
     nonisolated static let dsaRunTimeout: Duration = .seconds(6)
     nonisolated static let dsaSubmitTimeout: Duration = .seconds(8)
-    nonisolated static let webSubmitTimeout: Duration = .seconds(6)
+    nonisolated static let webSubmitTimeout: Duration = .seconds(8)
 
     struct ScreenSnapshot {
         let capture: ScreenCaptureService.CapturedImage
@@ -132,6 +139,17 @@ extension AutomationEngine {
             codingContext.referenceLabels = reference.labels
         }
 
+        if let hint = CopilotEngine.shared.pendingHint, !hint.isEmpty {
+            codingContext.referenceBlock = (codingContext.referenceBlock.map { $0 + "\n\n" } ?? "") + "<user_hint>\n\(hint)\n</user_hint>"
+            CopilotEngine.shared.pendingHint = nil
+        }
+        CopilotEngine.shared.preferStrongModelOnce = false
+
+        // The strongest healthy coding models write and repair the code.
+        let codingSlots = appState.smartTaskRouting ? TaskModelRouter.route(context.slots, tier: .coding) : context.slots
+        let copilot = CopilotEngine.shared
+        copilot.think("Read the problem (\(description.count) characters) and \(starterFiles.count) file\(starterFiles.count == 1 ? "" : "s")")
+
         // 5. Solve.
         appState.automationProgressText = "\(label) · Writing code..."
         let jpeg = try? await Task.detached(priority: .userInitiated) { [image = screen.capture.cgImage] in
@@ -143,7 +161,7 @@ extension AutomationEngine {
         var solution = try await CodingSolver.solve(
             codingContext,
             screenshotJPEG: jpeg,
-            slots: context.slots,
+            slots: codingSlots,
             quotaEngine: context.quotaEngine,
             onStatusUpdate: status
         )
@@ -153,53 +171,211 @@ extension AutomationEngine {
         appState.automationProgressText = "\(label) · Entering code..."
         try await inject(solution.files, task: task, tabNames: tabNames, screen: screen)
 
+        copilot.think("Wrote \(solution.files.map(\.filename).joined(separator: ", "))")
+        copilot.lastCode = solution.files
+
         guard appState.autoRunSelfHeal else {
-            return CodingOutcome(summary: "Code entered (Auto-Run off)", passed: nil, skipped: false, solution: solution, bestFraction: nil, repairs: 0)
+            let hasSubmit = CodeIDECalibrator.actionButton(.submit, in: screen.lines, classification: screen.classification) != nil
+            return CodingOutcome(
+                summary: "Code entered (Auto-Run off)", passed: nil, skipped: false, solution: solution, bestFraction: nil, repairs: 0,
+                gateApplies: hasSubmit,
+                pauseReason: hasSubmit ? "Code entered — review it and press Submit (Auto-Run is off)" : nil
+            )
         }
 
-        // 7. Test → read results → repair.
-        var best: TestReport?
+        // 7. Submit → read the WHOLE Results pane → 100% gate → targeted repair, until 100% or the limit.
+        var best: ResultEvaluator.Evaluation?
+        var signatures: [String] = []
         var repairs = 0
-        let maxRepairs = max(0, min(5, appState.maxSelfHealRetries))
+        let maxRepairs = max(0, min(6, appState.maxSelfHealRetries))
         while true {
             try checkPauseAndMouseMove()
-            appState.automationProgressText = "\(label) · Testing\(repairs > 0 ? " (fix \(repairs))" : "")..."
-            let report = try await runTests(task: task, context: context)
-            if best == nil || (report.fraction ?? 0) > (best?.fraction ?? -1) { best = report }
+            appState.automationProgressText = "\(label) · \(repairs > 0 ? "Re-submitting (fix \(repairs))" : "Submitting")..."
+            let attempt = try await submitAndEvaluate(task: task, context: context)
+            guard attempt.hadSubmit else {
+                copilot.think("No per-question Submit / Check button — code left in the editor")
+                return CodingOutcome(summary: "Code entered — no Submit button found", passed: nil, skipped: false, solution: solution, bestFraction: nil, repairs: repairs)
+            }
+            let evaluation = attempt.evaluation
+            if best == nil || (evaluation.percent ?? -1) > (best?.percent ?? -1) { best = evaluation }
+            let failures = attempt.failures
+            let checks = evaluation.report.totalCount ?? evaluation.report.maxScore
+            copilot.think("Reading \(checks.map { "\($0) checks" } ?? "results")... \(evaluation.isPerfect ? "all passed" : "\(failures.count) failing") → \(evaluation.percent.map { "\($0)%" } ?? evaluation.report.summary)")
 
-            if report.status == .passed {
+            let decision = ResultEvaluator.gate(evaluation, failures: failures, repairsDone: repairs, maxRepairs: maxRepairs, previousSignatures: signatures)
+            signatures.append(ResultEvaluator.failureSignature(failures))
+            switch decision {
+            case .advance:
                 let suffix = repairs > 0 ? " after \(repairs) fix\(repairs == 1 ? "" : "es")" : ""
-                return CodingOutcome(summary: "Passed \(report.summary)\(suffix)", passed: true, skipped: false, solution: solution, bestFraction: report.fraction ?? 1, repairs: repairs)
+                copilot.think("\(evaluation.report.summary) (100%)\(suffix) — moving on")
+                return CodingOutcome(summary: "Passed \(evaluation.report.summary) (100%)\(suffix)", passed: true, skipped: false, solution: solution,
+                                     bestFraction: 1, repairs: repairs, gateApplies: true, percent: 100)
+            case .waitForResult:
+                return CodingOutcome(summary: "Result unclear", passed: nil, skipped: false, solution: solution, bestFraction: best?.report.fraction,
+                                     repairs: repairs, gateApplies: true, pauseReason: "Submitted, but no score appeared within 8 s",
+                                     remainingFailures: failures, percent: best?.percent)
+            case .pause(let reason):
+                copilot.think("Paused: \(reason)")
+                return CodingOutcome(summary: "Not 100% — \(reason)", passed: false, skipped: false, solution: solution,
+                                     bestFraction: best?.report.fraction, repairs: repairs, gateApplies: true,
+                                     pauseReason: "Paused: \(reason)", remainingFailures: failures, percent: evaluation.percent)
+            case .repair(let attemptNumber):
+                repairs = attemptNumber
+                appState.automationProgressText = "\(label) · Self-healing (\(repairs)/\(maxRepairs))..."
+                appState.statusMessage = "\(label): \(failures.count) failing check\(failures.count == 1 ? "" : "s") — repairing..."
+                DiagnosticLog.shared.record("\(label): self-heal \(repairs) — \(failures.prefix(6).joined(separator: " | ").prefix(400))")
+                let report = ([evaluation.report.failureKind.map { "Verdict: \($0)" }, "Result: \(evaluation.percent.map { "\($0)%" } ?? evaluation.report.summary)"]
+                    .compactMap { $0 } + failures).joined(separator: "\n")
+                let previous = solution.files
+                solution = try await CodingSolver.repair(
+                    codingContext,
+                    current: previous,
+                    failureReport: report,
+                    attempt: repairs,
+                    passedChecks: evaluation.passedChecks,
+                    slots: codingSlots,
+                    quotaEngine: context.quotaEngine,
+                    onStatusUpdate: status
+                )
+                // Re-inject only the tabs the fix changed.
+                let changed = solution.files.filter { file in
+                    previous.first { $0.filename.lowercased() == file.filename.lowercased() }?.code != file.code
+                }
+                copilot.lastCode = solution.files
+                copilot.think("Patching \(changed.isEmpty ? "code" : changed.map(\.filename).joined(separator: ", "))... re-submitting")
+                let current = try await snapshot(context)
+                try await inject(changed.isEmpty ? solution.files : changed, task: task, tabNames: tabNames, screen: current)
             }
-            if report.status != .failed || repairs >= maxRepairs {
-                let bestSummary = best.map { "best \($0.summary)" } ?? "no result read"
-                let verdict = report.status == .failed ? "Not passed" : "Result unclear"
-                return CodingOutcome(summary: "\(verdict) — \(bestSummary)", passed: report.status == .failed ? false : nil, skipped: false, solution: solution, bestFraction: best?.fraction, repairs: repairs)
-            }
-
-            repairs += 1
-            appState.automationProgressText = "\(label) · Self-healing (\(repairs)/\(maxRepairs))..."
-            appState.statusMessage = "\(label): \(report.failureKind ?? "Checks failed") — repairing..."
-            DiagnosticLog.shared.record("\(label): self-heal \(repairs) — \(report.failureReport.prefix(300))")
-            solution = try await CodingSolver.repair(
-                codingContext,
-                current: solution.files,
-                failureReport: report.failureReport,
-                attempt: repairs,
-                slots: context.slots,
-                quotaEngine: context.quotaEngine,
-                onStatusUpdate: status
-            )
-            let current = try await snapshot(context)
-            try await inject(solution.files, task: task, tabNames: tabNames, screen: current)
         }
+    }
+
+    struct SubmitAttempt {
+        var hadSubmit: Bool
+        var evaluation: ResultEvaluator.Evaluation
+        var failures: [String]
+    }
+
+    /// Run (DSA) → Submit → wait up to 8 s for a stable score → scroll the whole Results pane for every failure.
+    func submitAndEvaluate(task: ScreenTask, context: CodingRunContext) async throws -> SubmitAttempt {
+        let appState = context.appState
+        var screen = try await snapshot(context)
+
+        if task == .dsaCodeIDE, let run = CodeIDECalibrator.actionButton(.run, in: screen.lines, classification: screen.classification) {
+            let before = resultText(screen)
+            try await guardedClick(screen.quartzCenter(of: run), label: run, frame: screen, allowRepeatable: appState.autoRunSelfHeal)
+            let runText = try await waitForStableResult(changedFrom: before, timeout: Self.dsaRunTimeout, context: context)
+            let runEvaluation = ResultEvaluator.evaluate(runText)
+            if runEvaluation.report.status == .failed {
+                // Sample tests already fail: repair before spending a submission.
+                let failures = try await stitchedFailures(context: context, fallbackText: runText)
+                return SubmitAttempt(hadSubmit: true, evaluation: runEvaluation, failures: failures)
+            }
+            screen = try await snapshot(context)
+        }
+
+        guard let submit = CodeIDECalibrator.actionButton(.submit, in: screen.lines, classification: screen.classification) else {
+            return SubmitAttempt(hadSubmit: false, evaluation: ResultEvaluator.evaluate(""), failures: [])
+        }
+        let before = resultText(screen)
+        try await guardedClick(screen.quartzCenter(of: submit), label: submit, frame: screen, allowRepeatable: appState.autoRunSelfHeal)
+        let text = try await waitForStableResult(changedFrom: before, timeout: Self.dsaSubmitTimeout, context: context)
+        let evaluation = ResultEvaluator.evaluate(text)
+        guard !evaluation.isPerfect else { return SubmitAttempt(hadSubmit: true, evaluation: evaluation, failures: []) }
+        let failures = try await stitchedFailures(context: context, fallbackText: text)
+        // Re-evaluate over everything that was scrolled into view (a score may sit below the first viewport).
+        return SubmitAttempt(hadSubmit: true, evaluation: evaluation, failures: failures)
+    }
+
+    // MARK: Copilot actions
+
+    /// Copilot "Apply to Editor": writes the files into the matching editor tabs (popup guard included).
+    func copilotApplyCode(_ files: [CodeFile], context: CodingRunContext) async throws {
+        prepareForManualAction()
+        let screen = try await snapshot(context)
+        let task: ScreenTask = screen.classification.task.isCoding ? screen.classification.task
+            : (screen.classification.fileTabs.isEmpty ? .dsaCodeIDE : .webDevIDE)
+        try await inject(files, task: task, tabNames: screen.classification.fileTabs.map(\.text), screen: screen)
+    }
+
+    /// Copilot "Apply & Re-Submit": apply, submit, read the full results, report the score.
+    func copilotResubmit(_ files: [CodeFile], context: CodingRunContext) async throws -> String {
+        try await copilotApplyCode(files, context: context)
+        let screen = try await snapshot(context)
+        let task: ScreenTask = screen.classification.task.isCoding ? screen.classification.task : .webDevIDE
+        let attempt = try await submitAndEvaluate(task: task, context: context)
+        guard attempt.hadSubmit else { return "Applied — no per-question Submit / Check button found" }
+        CopilotEngine.shared.lastFailures = attempt.failures
+        if attempt.evaluation.isPerfect { return "Re-submitted: \(attempt.evaluation.report.summary) (100%) ✓" }
+        let score = attempt.evaluation.percent.map { "\($0)%" } ?? attempt.evaluation.report.summary
+        if !attempt.failures.isEmpty {
+            CopilotEngine.shared.presentCard(.failingChecks(task: task.displayName, score: attempt.evaluation.percent,
+                                                            reason: "Still \(score) after the fix", failures: attempt.failures))
+        }
+        return "Re-submitted: \(score) — \(attempt.failures.count) check\(attempt.failures.count == 1 ? "" : "s") still failing"
+    }
+
+    /// Single-answer input exercises with their own Check / Submit button: press it and read the verdict.
+    /// `applies` is false when there is no such button (then the old advance rules hold).
+    func checkSingleInputSubmission(context: CodingRunContext) async throws -> (applies: Bool, evaluation: ResultEvaluator.Evaluation?, failures: [String]) {
+        let screen = try await snapshot(context)
+        guard let submit = CodeIDECalibrator.actionButton(.submit, in: screen.lines, classification: screen.classification) else {
+            return (false, nil, [])
+        }
+        let before = resultText(screen)
+        try await guardedClick(screen.quartzCenter(of: submit), label: submit, frame: screen, allowRepeatable: context.appState.autoRunSelfHeal)
+        let text = try await waitForStableResult(changedFrom: before, timeout: Self.webSubmitTimeout, context: context)
+        let evaluation = ResultEvaluator.evaluate(text)
+        return (true, evaluation, evaluation.isPerfect ? [] : TestResultParser.failureLines(in: text))
+    }
+
+    /// Scroll-stitches the Results / Test Result pane top → bottom and returns every distinct failing check.
+    func stitchedFailures(context: CodingRunContext, fallbackText: String) async throws -> [String] {
+        let screen = try await snapshot(context)
+        let hoverNormalized = ScrollStitchCapture.resultsHoverPoint(classification: screen.classification)
+        let hover = CGPoint(
+            x: screen.quartzRect.minX + screen.quartzRect.width * hoverNormalized.x,
+            y: screen.quartzRect.minY + screen.quartzRect.height * hoverNormalized.y
+        )
+        let pages = try await withSyntheticPointerWindow(returning: {
+            try await ScrollStitchCapture.captureFullResults(initialText: self.resultText(screen), hover: hover) { [unowned self] in
+                let frame = try await self.snapshot(context)
+                return (self.resultText(frame), frame.hash)
+            }
+        })
+        let failures = ResultEvaluator.aggregateFailures(pages: pages + [fallbackText])
+        CopilotEngine.shared.lastFailures = failures
+        return failures
+    }
+
+    /// Polls every 500 ms (up to `timeout`) until the results text changed and two reads in a row agree on
+    /// a pass / fail / score, so a half-rendered Results pane is never judged.
+    func waitForStableResult(changedFrom before: String, timeout: Duration, context: CodingRunContext) async throws -> String {
+        let deadline = ContinuousClock.now + timeout
+        var previous: ResultEvaluator.Evaluation?
+        var latestText = before
+        while ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(500))
+            try checkPauseAndMouseMove()
+            let screen = try await snapshot(context)
+            let text = resultText(screen)
+            guard text != before else { continue }
+            latestText = text
+            let evaluation = ResultEvaluator.evaluate(text)
+            let decided = evaluation.isPerfect || evaluation.report.status == .failed || evaluation.percent != nil
+            if decided, let previous, previous.percent == evaluation.percent, previous.isPerfect == evaluation.isPerfect,
+               previous.report.status == evaluation.report.status {
+                return text
+            }
+            previous = decided ? evaluation : nil
+        }
+        return latestText
     }
 
     // MARK: Editor I/O
 
     /// Focuses the editor, selects all and copies it with the user's clipboard preserved. Nil when nothing came back.
     func copyEditorContents(screen: ScreenSnapshot) async throws -> String? {
-        guard let focus = CodeIDECalibrator.editorFocusPoint(for: screen.classification, frameSize: screen.quartzRect.size) else {
+        guard CodeIDECalibrator.editorFocusPoint(for: screen.classification, frameSize: screen.quartzRect.size) != nil else {
             return nil
         }
         let pasteboard = NSPasteboard.general
@@ -208,9 +384,8 @@ extension AutomationEngine {
         pasteboard.clearContents()
         let changeCount = pasteboard.changeCount
 
+        try await focusEditorSafely(screen: screen)
         try await withSyntheticPointerWindow {
-            try await AccessibilityHelper.postActivatedLeftClick(at: screen.quartzPoint(focus))
-            try await Task.sleep(for: .milliseconds(60))
             try await AccessibilityHelper.postKeyCombo(virtualKey: 0x00, flags: .maskCommand) // Cmd+A
             try await Task.sleep(for: .milliseconds(40))
             try await AccessibilityHelper.postKeyCombo(virtualKey: 0x08, flags: .maskCommand) // Cmd+C
@@ -224,7 +399,7 @@ extension AutomationEngine {
 
     /// Replaces each file's editor contents: Cmd+A → Backspace → clipboard-preserving Cmd+V (never typed).
     func inject(_ files: [CodeFile], task: ScreenTask, tabNames: [String], screen: ScreenSnapshot) async throws {
-        guard let focus = CodeIDECalibrator.editorFocusPoint(for: screen.classification, frameSize: screen.quartzRect.size) else {
+        guard CodeIDECalibrator.editorFocusPoint(for: screen.classification, frameSize: screen.quartzRect.size) != nil else {
             throw CodingWorkflowError("Could not locate the code editor inside the QuestionFrame")
         }
         let tabs = screen.classification.fileTabs
@@ -248,40 +423,51 @@ extension AutomationEngine {
                 try await guardedClick(screen.quartzCenter(of: tab), label: tab, frame: screen, allowRepeatable: false)
                 try await Task.sleep(for: Self.tabSwitchSettle)
             }
+            try await focusEditorSafely(screen: screen)
             try await withSyntheticPointerWindow {
-                try await AccessibilityHelper.postActivatedLeftClick(at: screen.quartzPoint(focus))
-                try await Task.sleep(for: .milliseconds(60))
                 try await self.clearFocusedField()
                 try await self.pastePreservingClipboard(target.file.code)
             }
         }
     }
 
-    // MARK: Testing
-
-    func runTests(task: ScreenTask, context: CodingRunContext) async throws -> TestReport {
-        let appState = context.appState
-        var screen = try await snapshot(context)
-
-        if task == .dsaCodeIDE, let run = CodeIDECalibrator.actionButton(.run, in: screen.lines, classification: screen.classification) {
-            let before = resultText(screen)
-            try await guardedClick(screen.quartzCenter(of: run), label: run, frame: screen, allowRepeatable: appState.autoRunSelfHeal)
-            let runReport = try await waitForResult(changedFrom: before, timeout: Self.dsaRunTimeout, context: context)
-            if runReport.status == .failed { return runReport }
-            screen = try await snapshot(context)
+    /// Click a neutral editor spot → Esc ×2 → confirm by OCR that no References / Peek widget is open.
+    /// Only then may Cmd+A / Backspace / Cmd+V run (inside a peek widget they would edit the wrong buffer).
+    func focusEditorSafely(screen: ScreenSnapshot) async throws {
+        guard let point = CodeIDECalibrator.neutralEditorPoint(
+            for: screen.classification,
+            lines: screen.lines,
+            frameSize: screen.quartzRect.size
+        ) ?? CodeIDECalibrator.editorFocusPoint(for: screen.classification, frameSize: screen.quartzRect.size) else {
+            throw CodingWorkflowError("Could not locate the code editor inside the QuestionFrame")
         }
-
-        guard let submit = CodeIDECalibrator.actionButton(.submit, in: screen.lines, classification: screen.classification) else {
-            return TestReport(status: .unknown, failures: ["No per-question Submit button found"])
-        }
-        let before = resultText(screen)
-        try await guardedClick(screen.quartzCenter(of: submit), label: submit, frame: screen, allowRepeatable: appState.autoRunSelfHeal)
-        return try await waitForResult(
-            changedFrom: before,
-            timeout: task == .dsaCodeIDE ? Self.dsaSubmitTimeout : Self.webSubmitTimeout,
-            context: context
+        let target = ScreenCaptureService.CaptureTarget(
+            screenRect: screen.capture.screenRect,
+            primaryDisplayHeight: AccessibilityHelper.primaryDisplayHeight()
         )
+        for attempt in 0..<3 {
+            try checkPauseAndMouseMove()
+            try await withSyntheticPointerWindow {
+                AccessibilityHelper.releaseAllModifiers()
+                if attempt == 0 {
+                    try await AccessibilityHelper.postActivatedLeftClick(at: screen.quartzPoint(point))
+                } else {
+                    try await AccessibilityHelper.postLeftClick(at: screen.quartzPoint(point))
+                }
+                try await Task.sleep(for: .milliseconds(60))
+                try await AccessibilityHelper.dismissEditorPopups()
+            }
+            guard let check = try? await ScreenCaptureService.capture(target) else { return }
+            let lines = await Self.screenLines(in: check.cgImage)
+            if !CodeIDECalibrator.peekWidgetVisible(in: lines, classification: screen.classification) {
+                return
+            }
+            DiagnosticLog.shared.record("Code: a References/Peek widget is still open — dismissing again (\(attempt + 1))")
+        }
+        throw CodingWorkflowError("A code-editor popup (References / Peek) would not close — not editing")
     }
+
+    // MARK: Testing
 
     /// Text outside the editor (so code that mentions "error" is not read as a verdict).
     func resultText(_ screen: ScreenSnapshot) -> String {
@@ -291,21 +477,6 @@ extension AutomationEngine {
             .sorted(by: CodeIDECalibrator.readingOrder)
             .map(\.text)
             .joined(separator: "\n")
-    }
-
-    func waitForResult(changedFrom before: String, timeout: Duration, context: CodingRunContext) async throws -> TestReport {
-        let deadline = ContinuousClock.now + timeout
-        var latest = TestReport(status: .unknown, failures: [])
-        while ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(500))
-            try checkPauseAndMouseMove()
-            let screen = try await snapshot(context)
-            let text = resultText(screen)
-            guard text != before else { continue }
-            latest = TestResultParser.parse(text)
-            if latest.status == .passed || latest.status == .failed { return latest }
-        }
-        return latest
     }
 
     // MARK: Safety

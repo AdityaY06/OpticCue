@@ -109,14 +109,30 @@ final class AutomationEngine: ObservableObject {
             return nil
         }
 
-        mutating func advanceIndex() -> NavCalibrator.ResolvedTarget? {
-            currentQuestionIndex += 1
+        /// The index the current advance started from (nil when no advance is in flight).
+        private(set) var advancingFromIndex: Int?
+
+        /// Starts one advance. The target is always one past the question number actually visible on screen
+        /// (falling back to the tracked index), so a retry can never increment twice.
+        mutating func advanceIndex(visibleNumber: Int? = nil) -> NavCalibrator.ResolvedTarget? {
+            let from = visibleNumber ?? currentQuestionIndex
+            advancingFromIndex = from
+            currentQuestionIndex = PageTransitionLock.nextTargetIndex(visibleNumber: visibleNumber, trackedIndex: currentQuestionIndex)
             return navPlan?.resolveTarget(forNextQuestion: currentQuestionIndex)
+        }
+
+        /// The page turn was verified; adopt the number shown on screen when there is one.
+        mutating func commitAdvance(verifiedNumber: Int?) {
+            if let verifiedNumber, verifiedNumber >= 1 {
+                currentQuestionIndex = verifiedNumber
+            }
+            advancingFromIndex = nil
         }
 
         /// Undo an advance whose click never turned the page, so Resume retries the same question.
         mutating func revertAdvance() {
-            currentQuestionIndex = max(1, currentQuestionIndex - 1)
+            currentQuestionIndex = max(1, advancingFromIndex ?? (currentQuestionIndex - 1))
+            advancingFromIndex = nil
         }
 
         private static func sha256Hex(_ text: String) -> String {
@@ -234,6 +250,22 @@ final class AutomationEngine: ObservableObject {
     private var killSwitch = KillSwitchTracker()
     private var amberFlashDismissTask: Task<Void, Never>?
     private var pauseRequested = false
+
+    /// Copilot "Apply" actions run outside the AutoPilot loop: start from a clean pause / kill-switch state.
+    func prepareForManualAction() {
+        pauseRequested = false
+        killSwitch = KillSwitchTracker(
+            syntheticDepth: 0,
+            graceUntil: nil,
+            expectedCursorPoint: AccessibilityHelper.currentMouseLocationQuartz()
+        )
+    }
+
+    /// Copilot "Select Option": clicks the reviewed option row(s), with the same safety guard as AutoPilot.
+    func copilotSelectOptions(_ highlightRects: [CGRect], questionQuartzRect: CGRect, allowSubmitClicks: Bool) async throws {
+        prepareForManualAction()
+        try await performAutoMCQClicks(highlightRects: highlightRects, inQuartzRect: questionQuartzRect, allowSubmitClicks: allowSubmitClicks)
+    }
 
     func updateNavPlan(_ plan: NavCalibrator.NavPlan?) {
         cachedNavPlan = plan
@@ -379,23 +411,30 @@ final class AutomationEngine: ObservableObject {
                 let preSolveNormalized = AnswerCache.normalizeOCRText(preSolveText)
                 if stateMachine.isConsecutiveDuplicate(normalizedText: preSolveNormalized) {
                     DiagnosticLog.shared.record("\(progressLabel): Duplicate question detected — attempting fallback advance")
-                    if let fallbackNav = stateMachine.navPlan?.fallbackNextPoint
-                        ?? stateMachine.navPlan?.resolveTarget(forNextQuestion: currentIndex + 1)?.point {
+                    // The page is still on the question we just answered. Aim at the one right after the number
+                    // that is actually visible — never `tracked index + 1`, which skipped a question when the
+                    // tracked index had already moved on.
+                    let duplicatePrint = await transitionFingerprint(of: captured.cgImage)
+                    let intendedNext = duplicatePrint.headerNumber.map { $0 + 1 } ?? currentIndex
+                    if let fallbackNav = stateMachine.navPlan?.numberedPoint(for: intendedNext)
+                        ?? stateMachine.navPlan?.fallbackNextPoint
+                        ?? stateMachine.navPlan?.resolveTarget(forNextQuestion: intendedNext)?.point {
                         appState.statusMessage = "\(progressLabel): Duplicate screen — retrying advance..."
-                        let preHash = Self.croppedDHash(of: captured.cgImage)
+                        let lock = PageTransitionLock(advancingFromIndex: duplicatePrint.headerNumber ?? max(1, intendedNext - 1), before: duplicatePrint)
                         try await clickNavigationPoint(
                             fallbackNav,
                             allowSubmitClicks: appState.allowSubmitClicks
                         )
-                        let retryTurn = try await waitForDualSignalPageTurn(
-                            preOCRText: preSolveText,
-                            preCroppedHash: preHash,
-                            initialSequence: liveFrameBuffer?.latestFrameSequence(),
-                            timeout: Self.pageTurnRetryTimeout,
+                        let retryVerdict = try await waitForLockedTransition(
+                            lock,
+                            preCroppedHash: Self.croppedDHash(of: captured.cgImage),
+                            timeout: PageTransitionLock.timeout,
                             liveFrameBuffer: liveFrameBuffer,
                             captureTargetProvider: captureTargetProvider
                         )
-                        if retryTurn.turned {
+                        if case .advanced(let verified) = retryVerdict {
+                            stateMachine.commitAdvance(verifiedNumber: verified)
+                            appState.activeQuestionNumber = stateMachine.currentQuestionIndex
                             _ = try await waitForPageSettle(
                                 liveFrameBuffer: liveFrameBuffer,
                                 captureTargetProvider: captureTargetProvider
@@ -495,6 +534,22 @@ final class AutomationEngine: ObservableObject {
                         )
                     )
                     DiagnosticLog.shared.record("\(progressLabel): \(classification.task.rawValue) → \(outcome.summary)")
+
+                    // 100% gate: never move on from an exercise that is not fully passing.
+                    if let pauseReason = outcome.pauseReason {
+                        stateMachine.pauseSession(reason: pauseReason)
+                        appState.isAutomationPaused = true
+                        appState.pausedReason = pauseReason
+                        appState.statusMessage = pauseReason
+                        appState.automationProgressText = "\(progressLabel) · \(outcome.percent.map { "\($0)%" } ?? "paused")"
+                        CopilotEngine.shared.presentCard(.failingChecks(
+                            task: classification.task.displayName,
+                            score: outcome.percent,
+                            reason: pauseReason,
+                            failures: outcome.remainingFailures
+                        ))
+                        return
+                    }
                 } else if appState.skipCompletedQuestions,
                           ScreenTaskClassifier.isAlreadyCompleted(screenLines, task: classification.task) {
                     handledOutsideRouter = true
@@ -508,18 +563,29 @@ final class AutomationEngine: ObservableObject {
                     appState.lastCapture = captured
 
                     let baseSlots = waterfallSlotsProvider()
-                    let slots = appState.smartTaskRouting && appState.accuracyPreset != .maxAccuracy
-                        ? TaskModelRouter.route(baseSlots, tier: .fast)
-                        : baseSlots
-                    let routeConfig = LLMRouter.RouteRequestConfig(
+                    // "Try Stronger Model" from the Copilot: one question on the strongest tier with verification.
+                    let preferStrong = CopilotEngine.shared.preferStrongModelOnce
+                    CopilotEngine.shared.preferStrongModelOnce = false
+                    let slots: [LLMRouter.SlotCandidate]
+                    if preferStrong {
+                        slots = TaskModelRouter.route(baseSlots, tier: .coding)
+                    } else if appState.smartTaskRouting && appState.accuracyPreset != .maxAccuracy {
+                        slots = TaskModelRouter.route(baseSlots, tier: .fast)
+                    } else {
+                        slots = baseSlots
+                    }
+                    var routeConfig = LLMRouter.RouteRequestConfig(
                         assistanceMode: assistanceMode,
                         groundingMode: appState.groundingMode,
                         fullRowHighlight: appState.fullRowHighlight,
-                        enableLowConfidenceVerification: appState.accuracyPreset == .maxAccuracy,
+                        enableLowConfidenceVerification: preferStrong || appState.accuracyPreset == .maxAccuracy,
                         slots: slots,
                         hybridMode: appState.hybridMode,
                         localSlot: appState.localSlotCandidate
                     )
+                    routeConfig.extraHint = CopilotEngine.shared.pendingHint
+                    CopilotEngine.shared.pendingHint = nil
+                    CopilotEngine.shared.think("\(progressLabel): reading the question\(preferStrong ? " (strongest model)" : "")...")
 
                     let result = try await LLMRouter.solveAndGround(
                         image: captured.cgImage,
@@ -568,6 +634,12 @@ final class AutomationEngine: ObservableObject {
                     if result.confidence < Self.minimumConfidenceThreshold {
                         let pct = Int((result.confidence * 100).rounded())
                         let reason = "Paused: Low confidence (\(pct)%) — verify highlighted answer"
+                        CopilotEngine.shared.presentCard(.lowConfidenceAnswer(
+                            question: result.questionSnippet ?? "Question \(currentIndex)",
+                            picked: result.optionsSummary ?? "—",
+                            confidence: result.confidence,
+                            reasoning: result.reasoning ?? ""
+                        ))
                         triggerManualReviewPause(
                             result: result,
                             reason: reason,
@@ -610,6 +682,16 @@ final class AutomationEngine: ObservableObject {
                             inQuartzRect: questionQuartzRect,
                             allowSubmitClicks: appState.allowSubmitClicks
                         )
+                        // Confirm the click registered (the row's pixels changed) before anything advances.
+                        try await verifyOptionSelection(
+                            highlightRects: result.highlightRects,
+                            before: captured.cgImage,
+                            inQuartzRect: questionQuartzRect,
+                            progressLabel: progressLabel,
+                            appState: appState,
+                            liveFrameBuffer: liveFrameBuffer,
+                            target: target
+                        )
 
                     case .textInput:
                         let textToEnter = (result.inputText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
@@ -648,6 +730,34 @@ final class AutomationEngine: ObservableObject {
                             simulateKeystrokes: appState.simulateKeystrokes,
                             allowSubmitClicks: appState.allowSubmitClicks
                         )
+
+                        // 100% gate for input exercises that have their own Check / Submit button.
+                        if assistanceMode == .autoPilot, classification.task == .singleInput, appState.autoRunSelfHeal {
+                            let check = try await checkSingleInputSubmission(context: CodingRunContext(
+                                target: target,
+                                progressLabel: progressLabel,
+                                appState: appState,
+                                quotaEngine: quotaEngine,
+                                slots: waterfallSlotsProvider(),
+                                liveFrameBuffer: liveFrameBuffer,
+                                captureTargetProvider: captureTargetProvider
+                            ))
+                            if check.applies, let evaluation = check.evaluation, !evaluation.isPerfect {
+                                let score = evaluation.percent.map { "\($0)%" } ?? evaluation.report.failureKind ?? "not passed"
+                                let reason = "Paused: answer checked as \(score) — not moving on"
+                                CopilotEngine.shared.presentCard(.failingChecks(
+                                    task: classification.task.displayName,
+                                    score: evaluation.percent,
+                                    reason: reason,
+                                    failures: check.failures
+                                ))
+                                stateMachine.pauseSession(reason: reason)
+                                appState.isAutomationPaused = true
+                                appState.pausedReason = reason
+                                appState.statusMessage = reason
+                                return
+                            }
+                        }
                     }
                     solvedNormalized = result.ocrNormalizedText ?? preSolveNormalized
                 }
@@ -668,23 +778,13 @@ final class AutomationEngine: ObservableObject {
                     return
                 }
 
-                guard let resolvedNav = stateMachine.advanceIndex() else {
-                    stateMachine.stopSession()
-                    appState.statusMessage = "Quiz complete (reached end of navigation bar)"
-                    DiagnosticLog.shared.record("Reached end of navigation bar")
-                    onScheduleAnswerDismiss()
-                    return
-                }
-
-                let nextIndex = stateMachine.currentQuestionIndex
-                appState.activeQuestionNumber = nextIndex
-
                 guard let preTurnTarget = captureTargetProvider() else {
                     stateMachine.stopSession()
                     appState.statusMessage = "Overlay hidden — stopped"
                     return
                 }
 
+                // Snapshot (question number, stem, stem hash) BEFORE clicking Next / a number.
                 let preClickSnapshot: LiveFrameBuffer.StreamSnapshot?
                 let preClickCapture: ScreenCaptureService.CapturedImage
                 if let liveFrameBuffer, liveFrameBuffer.isActive,
@@ -695,23 +795,37 @@ final class AutomationEngine: ObservableObject {
                     preClickSnapshot = nil
                     preClickCapture = try await ScreenCaptureService.capture(preTurnTarget)
                 }
-
                 let preCroppedHash = Self.croppedDHash(of: preClickCapture.cgImage)
                 let preOCRText = await recognizePlainText(in: preClickCapture.cgImage)
-                let preHashHex = String(format: "%016llx", preCroppedHash)
+                let preFingerprint = await transitionFingerprint(of: preClickCapture.cgImage)
+
+                guard let resolvedNav = stateMachine.advanceIndex(visibleNumber: preFingerprint.headerNumber) else {
+                    stateMachine.stopSession()
+                    appState.statusMessage = "Quiz complete (reached end of navigation bar)"
+                    DiagnosticLog.shared.record("Reached end of navigation bar")
+                    onScheduleAnswerDismiss()
+                    return
+                }
+
+                let nextIndex = stateMachine.currentQuestionIndex
+                let advancingFrom = stateMachine.advancingFromIndex ?? currentIndex
+                appState.activeQuestionNumber = nextIndex
+                let lock = PageTransitionLock(advancingFromIndex: advancingFrom, before: preFingerprint)
 
                 print(
-                    "[OpticCue][Auto] Advance \(progressLabel) -> Q\(nextIndex) "
+                    "[OpticCue][Auto] Advance Q\(advancingFrom) -> Q\(nextIndex) "
                         + "| navMode=\(resolvedNav.modeDescription) "
                         + "| target=(\(String(format: "%.1f", resolvedNav.point.x)), \(String(format: "%.1f", resolvedNav.point.y))) "
-                        + "| preHash=0x\(preHashHex)"
+                        + "| header=\(preFingerprint.headerNumber.map(String.init) ?? "-") stem=\(preFingerprint.stemHash)"
                 )
 
                 appState.automationProgressText = "\(progressLabel) → Q\(nextIndex)..."
                 appState.statusMessage = "\(progressLabel): Advancing to Q\(nextIndex)..."
                 // Escalation ladder: activated click -> re-activated click -> AXPress -> '>' chevron.
-                // Each rung is verified by the dual OCR-Jaccard + dHash page-turn check.
-                let turnResult = try await advanceWithEscalation(
+                // One lock covers the whole ladder: every retry first re-checks a fresh frame, so a slow page
+                // that already turned is never clicked again.
+                let verdict = try await advanceWithEscalation(
+                    lock: lock,
                     primaryPoint: resolvedNav.point,
                     chevronPoint: stateMachine.navPlan?.fallbackNextPoint,
                     preOCRText: preOCRText,
@@ -722,18 +836,51 @@ final class AutomationEngine: ObservableObject {
                     liveFrameBuffer: liveFrameBuffer,
                     captureTargetProvider: captureTargetProvider
                 )
+                print("[OpticCue][Auto] PageTurn Q\(advancingFrom) -> Q\(nextIndex) | verdict=\(verdict)")
 
-                print(
-                    "[OpticCue][Auto] PageTurn \(progressLabel) -> Q\(nextIndex) "
-                        + "| turned=\(turnResult.turned) "
-                        + "| jaccard=\(String(format: "%.2f", turnResult.jaccardSimilarity))(<\(Self.pageTurnJaccardThreshold)) "
-                        + "| dHashDelta=\(turnResult.hammingDistance)(>=\(Self.pageTurnHammingThreshold))"
-                )
+                switch verdict {
+                case .advanced(let verified):
+                    stateMachine.commitAdvance(verifiedNumber: verified)
+                    appState.activeQuestionNumber = stateMachine.currentQuestionIndex
 
-                if !turnResult.turned {
+                case .skippedAhead(let from, let to):
+                    DiagnosticLog.shared.record("Warning: question number jumped \(from) → \(to) (expected \(from + 1))")
+                    let recovered = try await recoverSkippedQuestion(
+                        intended: from + 1,
+                        landedOn: to,
+                        progressLabel: progressLabel,
+                        appState: appState,
+                        liveFrameBuffer: liveFrameBuffer,
+                        captureTargetProvider: captureTargetProvider
+                    )
+                    if !recovered {
+                        stateMachine.commitAdvance(verifiedNumber: to)
+                        appState.activeQuestionNumber = to
+                        let reason = "Paused: jumped from Q\(from) to Q\(to) — Q\(from + 1) may be unanswered"
+                        stateMachine.pauseSession(reason: reason)
+                        appState.isAutomationPaused = true
+                        appState.pausedReason = reason
+                        appState.statusMessage = reason
+                        return
+                    }
+                    stateMachine.commitAdvance(verifiedNumber: from + 1)
+                    appState.activeQuestionNumber = from + 1
+
+                case .wentBack(let to):
+                    stateMachine.commitAdvance(verifiedNumber: to)
+                    appState.activeQuestionNumber = to
+                    let reason = "Paused: page moved back to Q\(to) — check the NavFrame"
+                    stateMachine.pauseSession(reason: reason)
+                    appState.isAutomationPaused = true
+                    appState.pausedReason = reason
+                    appState.statusMessage = reason
+                    DiagnosticLog.shared.record(reason)
+                    return
+
+                case .unchanged:
                     // Never claim "complete" when the click simply failed: pause with the exact reason and target.
                     let target = String(format: "(%.0f, %.0f)", resolvedNav.point.x, resolvedNav.point.y)
-                    let reason = "Paused: Q\(currentIndex) did not advance after all retries — check NavFrame target \(target)"
+                    let reason = "Paused: Q\(advancingFrom) did not advance after all retries — check NavFrame target \(target)"
                     stateMachine.revertAdvance()
                     appState.activeQuestionNumber = stateMachine.currentQuestionIndex
                     stateMachine.pauseSession(reason: reason)
@@ -741,22 +888,19 @@ final class AutomationEngine: ObservableObject {
                     appState.pausedReason = reason
                     appState.statusMessage = reason
                     appState.automationProgressText = "\(progressLabel) · stuck at \(target)"
-                    DiagnosticLog.shared.record(
-                        reason + String(format: " | jaccard=%.2f dHash=%d mode=%@",
-                                        turnResult.jaccardSimilarity, turnResult.hammingDistance, resolvedNav.modeDescription)
-                    )
+                    DiagnosticLog.shared.record(reason + " | mode=\(resolvedNav.modeDescription)")
                     return
                 }
 
                 // Wait for page transition / loading spinners to settle (2 stable frames 200ms apart, >= 15 OCR chars).
-                appState.statusMessage = "Q\(nextIndex): Waiting for page to settle..."
+                appState.statusMessage = "Q\(stateMachine.currentQuestionIndex): Waiting for page to settle..."
                 _ = try await waitForPageSettle(
                     liveFrameBuffer: liveFrameBuffer,
                     captureTargetProvider: captureTargetProvider
                 )
 
                 if let maxSteps, stepsExecutedThisRun >= maxSteps {
-                    let msg = "Step complete — ready for Q\(nextIndex)"
+                    let msg = "Step complete — ready for Q\(stateMachine.currentQuestionIndex)"
                     stateMachine.pauseSession(reason: msg)
                     appState.isAutomationPaused = true
                     appState.pausedReason = msg
@@ -827,6 +971,16 @@ final class AutomationEngine: ObservableObject {
         }
     }
 
+    /// Same as `withSyntheticPointerWindow(_:)`, returning the operation's value.
+    func withSyntheticPointerWindow<T>(returning operation: () async throws -> T) async throws -> T {
+        var value: T?
+        try await withSyntheticPointerWindow {
+            value = try await operation()
+        }
+        guard let value else { throw CancellationError() }
+        return value
+    }
+
     func withSyntheticPointerWindow(
         _ operation: () async throws -> Void
     ) async throws {
@@ -857,9 +1011,11 @@ final class AutomationEngine: ObservableObject {
         var targetPoints: [CGPoint] = []
         for normRect in highlightRects {
             guard let clamped = OverlayView.validNormalizedRect(normRect) else { continue }
-            let point = AccessibilityHelper.quartzScreenPoint(
-                forNormalizedTopLeftRect: clamped,
-                insideQuartzRect: questionQuartzRect
+            // Safe interior of the option row (left part of the text), away from edges, scrollbars and links.
+            let safe = OptionRowGrounding.safeClickPoint(for: .init(label: nil, text: "", rect: clamped))
+            let point = CGPoint(
+                x: questionQuartzRect.minX + questionQuartzRect.width * min(max(safe.x, clamped.minX + 0.005), clamped.maxX - 0.005),
+                y: questionQuartzRect.minY + questionQuartzRect.height * safe.y
             )
             try await verifySafeClickTarget(point, allowSubmitClicks: allowSubmitClicks)
             targetPoints.append(point)
@@ -1054,7 +1210,65 @@ final class AutomationEngine: ObservableObject {
         case chevronClick = "'>' chevron click"
     }
 
+    /// Fast OCR fingerprint of the question on screen (same OCR level before and after, so stems compare fairly).
+    func transitionFingerprint(of image: CGImage) async -> QuestionFingerprint {
+        let lines = (try? await VisionOCRService.recognizeLines(in: image, recognitionLevel: .fast, usesLanguageCorrection: false)) ?? []
+        return QuestionFingerprint(lines: lines.map(ScreenLine.init))
+    }
+
+    private func freshImage(
+        liveFrameBuffer: LiveFrameBuffer?,
+        captureTargetProvider: @escaping @MainActor () -> ScreenCaptureService.CaptureTarget?
+    ) async throws -> CGImage? {
+        if let liveFrameBuffer, liveFrameBuffer.isActive, let snapshot = liveFrameBuffer.latestFrameSnapshot() {
+            return snapshot.capturedImage.cgImage
+        }
+        guard let target = captureTargetProvider() else { return nil }
+        return try await ScreenCaptureService.capture(target).cgImage
+    }
+
+    /// Polls every 150 ms (up to `timeout`) and returns as soon as the question number goes up or the stem
+    /// changes. Screens with no readable stem or number fall back to the visual (dHash) signal.
+    func waitForLockedTransition(
+        _ lock: PageTransitionLock,
+        preCroppedHash: UInt64,
+        timeout: Duration,
+        liveFrameBuffer: LiveFrameBuffer?,
+        captureTargetProvider: @escaping @MainActor () -> ScreenCaptureService.CaptureTarget?
+    ) async throws -> PageTransitionLock.Verdict {
+        let textless = lock.before.normalizedStem.isEmpty && lock.before.headerNumber == nil
+        let deadline = ContinuousClock.now + timeout
+        var lastHash: UInt64?
+        while !Task.isCancelled {
+            try await Task.sleep(for: PageTransitionLock.pollInterval)
+            try Task.checkCancellation()
+            try checkPauseAndMouseMove()
+            let isFinal = ContinuousClock.now >= deadline
+            guard let image = try await freshImage(liveFrameBuffer: liveFrameBuffer, captureTargetProvider: captureTargetProvider) else {
+                return .unchanged
+            }
+            let hash = Self.croppedDHash(of: image)
+            if textless {
+                if Self.hammingDistance(preCroppedHash, hash) >= Self.pageTurnHammingThreshold {
+                    try await Task.sleep(for: Self.pageTurnSettleDelay)
+                    return .advanced(verifiedNumber: nil)
+                }
+            } else if lastHash != hash || isFinal {
+                // OCR only when the frame actually changed (or on the final poll).
+                lastHash = hash
+                let verdict = lock.evaluate(await transitionFingerprint(of: image))
+                if verdict != .unchanged {
+                    try await Task.sleep(for: Self.pageTurnSettleDelay)
+                    return verdict
+                }
+            }
+            if isFinal { return .unchanged }
+        }
+        throw CancellationError()
+    }
+
     private func advanceWithEscalation(
+        lock: PageTransitionLock,
         primaryPoint: CGPoint,
         chevronPoint: CGPoint?,
         preOCRText: String,
@@ -1064,17 +1278,30 @@ final class AutomationEngine: ObservableObject {
         appState: AppState,
         liveFrameBuffer: LiveFrameBuffer?,
         captureTargetProvider: @escaping @MainActor () -> ScreenCaptureService.CaptureTarget?
-    ) async throws -> PageTurnCheck {
+    ) async throws -> PageTransitionLock.Verdict {
         var rungs: [AdvanceRung] = [.activatedClick, .reactivatedClick, .accessibilityPress]
         if let chevronPoint, hypot(chevronPoint.x - primaryPoint.x, chevronPoint.y - primaryPoint.y) > 6 {
             rungs.append(.chevronClick)
         }
 
-        var latest = PageTurnCheck(turned: false, jaccardSimilarity: 1.0, hammingDistance: 0)
         for (attempt, rung) in rungs.enumerated() {
             try Task.checkCancellation()
             try checkPauseAndMouseMove()
             if attempt > 0 {
+                // Never fire a blind retry: a slow page may have turned after the wait window closed.
+                if let image = try await freshImage(liveFrameBuffer: liveFrameBuffer, captureTargetProvider: captureTargetProvider) {
+                    let late: PageTransitionLock.Verdict
+                    if lock.before.normalizedStem.isEmpty && lock.before.headerNumber == nil {
+                        late = Self.hammingDistance(preCroppedHash, Self.croppedDHash(of: image)) >= Self.pageTurnHammingThreshold
+                            ? .advanced(verifiedNumber: nil) : .unchanged
+                    } else {
+                        late = lock.evaluate(await transitionFingerprint(of: image))
+                    }
+                    if late != .unchanged {
+                        DiagnosticLog.shared.record("\(progressLabel): page turned late — retry cancelled")
+                        return late
+                    }
+                }
                 appState.statusMessage = "\(progressLabel): Page unchanged — retrying (\(rung.rawValue))..."
             }
 
@@ -1093,29 +1320,86 @@ final class AutomationEngine: ObservableObject {
                 try await clickNavigationPoint(chevronPoint, allowSubmitClicks: appState.allowSubmitClicks)
             }
 
-            latest = try await waitForDualSignalPageTurn(
-                preOCRText: preOCRText,
+            let verdict = try await waitForLockedTransition(
+                lock,
                 preCroppedHash: preCroppedHash,
-                initialSequence: attempt == 0 ? initialSequence : liveFrameBuffer?.latestFrameSequence(),
-                timeout: attempt == 0 ? Self.pageTurnInitialTimeout : Self.pageTurnRetryTimeout,
+                timeout: attempt == 0 ? PageTransitionLock.timeout : Self.pageTurnRetryTimeout,
                 liveFrameBuffer: liveFrameBuffer,
                 captureTargetProvider: captureTargetProvider
             )
-            print(
-                "[OpticCue][Auto] Advance rung \(attempt + 1)/\(rungs.count) (\(rung.rawValue)) "
-                    + "| turned=\(latest.turned) "
-                    + "| jaccard=\(String(format: "%.2f", latest.jaccardSimilarity)) "
-                    + "| dHashDelta=\(latest.hammingDistance)"
-            )
-            if latest.turned {
+            print("[OpticCue][Auto] Advance rung \(attempt + 1)/\(rungs.count) (\(rung.rawValue)) | verdict=\(verdict)")
+            if verdict != .unchanged {
                 if attempt > 0 {
                     DiagnosticLog.shared.record("\(progressLabel): advanced via \(rung.rawValue)")
                 }
-                return latest
+                return verdict
             }
         }
         DiagnosticLog.shared.record("\(progressLabel): page unchanged after \(rungs.count) advance attempts")
-        return latest
+        return .unchanged
+    }
+
+    /// The number jumped by 2+: with a numbered palette, step back to the intended question and confirm it.
+    private func recoverSkippedQuestion(
+        intended: Int,
+        landedOn: Int,
+        progressLabel: String,
+        appState: AppState,
+        liveFrameBuffer: LiveFrameBuffer?,
+        captureTargetProvider: @escaping @MainActor () -> ScreenCaptureService.CaptureTarget?
+    ) async throws -> Bool {
+        guard let point = stateMachine.navPlan?.numberedPoint(for: intended),
+              let image = try await freshImage(liveFrameBuffer: liveFrameBuffer, captureTargetProvider: captureTargetProvider)
+        else { return false }
+        appState.statusMessage = "\(progressLabel): Landed on Q\(landedOn) — going back to Q\(intended)"
+        let landedPrint = await transitionFingerprint(of: image)
+        try await clickNavigationPoint(point, allowSubmitClicks: appState.allowSubmitClicks)
+        let lock = PageTransitionLock(advancingFromIndex: landedOn, before: landedPrint)
+        let verdict = try await waitForLockedTransition(
+            lock,
+            preCroppedHash: Self.croppedDHash(of: image),
+            timeout: PageTransitionLock.timeout,
+            liveFrameBuffer: liveFrameBuffer,
+            captureTargetProvider: captureTargetProvider
+        )
+        if case .wentBack(let number) = verdict, number == intended {
+            DiagnosticLog.shared.record("\(progressLabel): recovered skipped Q\(intended)")
+            return true
+        }
+        return false
+    }
+
+    /// After clicking an option, waits 250 ms and checks the option's own region changed (radio filled, card
+    /// highlighted). If not, clicks its centre once more; if it still did not change, pauses instead of advancing.
+    private func verifyOptionSelection(
+        highlightRects: [CGRect],
+        before: CGImage,
+        inQuartzRect questionQuartzRect: CGRect,
+        progressLabel: String,
+        appState: AppState,
+        liveFrameBuffer: LiveFrameBuffer?,
+        target: ScreenCaptureService.CaptureTarget
+    ) async throws {
+        guard let rect = highlightRects.first.flatMap({ OverlayView.validNormalizedRect($0) }),
+              let beforeHash = OptionSelectionCheck.regionHash(of: before, normalizedRect: rect)
+        else { return }
+        for attempt in 0..<2 {
+            try await Task.sleep(for: OptionSelectionCheck.verifyDelay)
+            let after = try await captureLatest(liveFrameBuffer: liveFrameBuffer, target: target)
+            if let afterHash = OptionSelectionCheck.regionHash(of: after.cgImage, normalizedRect: rect),
+               OptionSelectionCheck.regionChanged(beforeHash: beforeHash, afterHash: afterHash) {
+                return
+            }
+            guard attempt == 0 else { break }
+            DiagnosticLog.shared.record("\(progressLabel): option click not reflected — clicking its centre again")
+            let center = AccessibilityHelper.quartzScreenPoint(forNormalizedTopLeftRect: rect, insideQuartzRect: questionQuartzRect)
+            try await verifySafeClickTarget(center, allowSubmitClicks: appState.allowSubmitClicks)
+            try await withSyntheticPointerWindow {
+                try await AccessibilityHelper.postActivatedLeftClick(at: center)
+            }
+        }
+        // Some sites show no visual change on selection; don't block them, but record it.
+        DiagnosticLog.shared.record("\(progressLabel): could not confirm the selection visually")
     }
 
     private func clickNavigationPoint(_ nextPoint: CGPoint, allowSubmitClicks: Bool) async throws {

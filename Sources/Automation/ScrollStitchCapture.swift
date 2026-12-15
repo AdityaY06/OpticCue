@@ -5,7 +5,9 @@ import Foundation
 /// steps, captures up to `maxFrames` viewports until the pane stops moving, merges the overlapping OCR
 /// lines, then scrolls back to the top.
 enum ScrollStitchCapture {
-    nonisolated static let maxFrames = 3
+    nonisolated static let maxFrames = 6
+    /// Results / Test Result pane: up to 5 scroll steps until the pane stops moving.
+    nonisolated static let maxResultScrollSteps = 5
     nonisolated static let scrollLinesPerStep: Int32 = -6
     nonisolated static let stepsPerViewport = 3
 
@@ -90,5 +92,51 @@ enum ScrollStitchCapture {
         }
         await scrollBack()
         return collected.joined(separator: "\n")
+    }
+
+    /// Where to hover to scroll the results: the lower Test Result pane when there is one, otherwise the left
+    /// column (where Results / Submits tabs show their output). Normalized top-left frame coordinates.
+    nonisolated static func resultsHoverPoint(classification: ScreenClassification) -> CGPoint {
+        if let lower = classification.lowerPaneTop, lower < 0.95 {
+            return CGPoint(x: min(0.9, classification.splitX + (1 - classification.splitX) * 0.5), y: min(0.97, lower + (1 - lower) * 0.5))
+        }
+        return CGPoint(x: max(0.04, min(0.3, classification.splitX) * 0.5), y: 0.6)
+    }
+
+    /// Scrolls the Results pane from top to bottom and returns the text of every viewport (first = current).
+    /// Always scrolls back to the top afterwards. `capture` returns the results text and a frame dHash.
+    @MainActor
+    static func captureFullResults(
+        initialText: String,
+        hover: CGPoint,
+        capture: @MainActor () async throws -> (text: String, hash: UInt64)
+    ) async throws -> [String] {
+        var pages = [initialText]
+        var lastHash: UInt64?
+        var scrolledLines: Int32 = 0
+        func scrollBack() async {
+            guard scrolledLines != 0 else { return }
+            try? await AccessibilityHelper.postScroll(at: hover, lines: -scrolledLines)
+            scrolledLines = 0
+            try? await Task.sleep(for: .milliseconds(150))
+        }
+        do {
+            for _ in 0..<maxResultScrollSteps {
+                try Task.checkCancellation()
+                let delta = scrollLinesPerStep * Int32(stepsPerViewport)
+                try await AccessibilityHelper.postScroll(at: hover, lines: delta)
+                scrolledLines += delta
+                try await Task.sleep(for: .milliseconds(220))
+                let frame = try await capture()
+                if let lastHash, AutomationEngine.hammingDistance(lastHash, frame.hash) <= 2 { break }
+                lastHash = frame.hash
+                if frame.text != pages.last { pages.append(frame.text) }
+            }
+        } catch {
+            await scrollBack()
+            throw error
+        }
+        await scrollBack()
+        return pages
     }
 }

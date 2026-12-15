@@ -48,6 +48,35 @@ enum CodeIDECalibrator {
         return CGRect(x: minX, y: top, width: max(0.05, 1 - minX), height: max(0.05, bottom - top))
     }
 
+    /// A click spot inside the editor that is unlikely to sit on a symbol: just right of the line-number
+    /// gutter, near the bottom of the editor, moved to blank space if an OCR line covers it. Clicking a symbol
+    /// (especially with a stray modifier) is what opens Monaco's References / Go to Definition peek.
+    nonisolated static func neutralEditorPoint(for classification: ScreenClassification, lines: [ScreenLine], frameSize: CGSize) -> CGPoint? {
+        guard frameSize.width > 40, frameSize.height > 40 else { return nil }
+        let editor = editorRegion(for: classification)
+        let x = min(editor.minX + 56 / frameSize.width, editor.maxX - 0.02)
+        let editorLines = lines.filter { editor.contains(CGPoint(x: $0.rect.midX, y: $0.rect.midY)) }
+        func covered(_ y: CGFloat) -> Bool {
+            editorLines.contains { $0.rect.insetBy(dx: -0.004, dy: -0.006).contains(CGPoint(x: x, y: y)) }
+        }
+        let bottom = editor.maxY - 18 / frameSize.height
+        var y = bottom
+        let step = 14 / frameSize.height
+        while y > editor.minY + 0.02, covered(y) { y -= step }
+        if covered(y) { y = bottom }
+        return CGPoint(x: x * frameSize.width, y: y * frameSize.height)
+    }
+
+    /// True when a Monaco / VS Code-style peek or references widget is open inside the editor.
+    nonisolated static func peekWidgetVisible(in lines: [ScreenLine], classification: ScreenClassification) -> Bool {
+        let editor = editorRegion(for: classification).insetBy(dx: -0.01, dy: -0.01)
+        let pattern = #"(?i)\breferences?\s*[-–—:]\s*references?\b|\bpeek\b|\bdefinitions?\s*[-–—]\s*|\b\d+\s+references?\b|go to definition"#
+        return lines.contains { line in
+            editor.contains(CGPoint(x: line.rect.midX, y: line.rect.midY))
+                && line.text.range(of: pattern, options: .regularExpression) != nil
+        }
+    }
+
     nonisolated static func center(of rect: CGRect, frameSize: CGSize) -> CGPoint {
         CGPoint(x: rect.midX * frameSize.width, y: rect.midY * frameSize.height)
     }
@@ -120,7 +149,8 @@ enum CodeIDECalibrator {
         func matches(_ key: String) -> Bool {
             switch self {
             case .run: return key == "run" || key == "run code" || key == "run tests"
-            case .submit: return key == "submit" || key == "submit code" || key == "submit solution"
+            case .submit:
+                return ["submit", "submit code", "submit solution", "check", "check answer", "check code", "verify", "verify answer"].contains(key)
             }
         }
     }
@@ -140,7 +170,10 @@ enum ButtonSafetyGuard {
         "sign out", "log out", "clear", "leave", "quit"
     ]
     /// Repeatable per-question actions, allowed only with Auto-Run & Self-Heal on.
-    nonisolated static let repeatable: Set<String> = ["run", "run code", "run tests", "submit", "submit code", "submit solution"]
+    nonisolated static let repeatable: Set<String> = [
+        "run", "run code", "run tests", "submit", "submit code", "submit solution",
+        "check", "check answer", "check code", "verify", "verify answer"
+    ]
 
     enum Decision: Equatable, Sendable {
         case allowed
