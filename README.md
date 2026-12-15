@@ -7,6 +7,12 @@
 
 Native macOS menu-bar vision overlay built with **Swift 6**, **ScreenCaptureKit**, **Apple Vision OCR**, and multi-provider LLM grounding (Gemini, Groq, OpenRouter, Mistral, Anthropic, any OpenAI-compatible endpoint, and on-device Gemma via Ollama).
 
+## What's New in v2.4.2
+
+- **Permissions now survive upgrades.** Builds are signed with a fixed certificate, so macOS recognises each new version as the same app and keeps your Screen Recording and Accessibility grants. (After upgrading to 2.4.2 you grant them one last time.)
+- **No more "granted but still asking" loop.** On launch, OpticCue removes its own stale permission entries left by older versions, so switching it on in System Settings works straight away. If it ever happens again, **Fix Permissions** in the menu-bar popover clears them, and **Reopen OpticCue** applies a new Screen Recording grant (macOS needs a restart for that one).
+- OpticCue now notices a granted permission by itself and continues, without reopening the popover.
+
 ## What's New in v2.4.1
 
 - **Always a working default model.** OpticCue now sends a tiny test request to your top models when you connect a key, at launch, and on **Test Models Now**, and uses the fastest one that actually answers. Models with no free quota, overloaded or removed for your key are skipped automatically (each one is re-tried later).
@@ -47,7 +53,7 @@ brew install --cask AdityaY06/tap/opticcue
 
 ## Manual `.dmg` Install
 
-1. Download `OpticCue-2.4.1.dmg` from [GitHub Releases](https://github.com/AdityaY06/OpticCue-Releases/releases/latest) and drag **OpticCue** into **Applications**.
+1. Download `OpticCue-2.4.2.dmg` from [GitHub Releases](https://github.com/AdityaY06/OpticCue-Releases/releases/latest) and drag **OpticCue** into **Applications**.
 2. Clear the macOS quarantine flag once in Terminal:
 
 ~~~bash

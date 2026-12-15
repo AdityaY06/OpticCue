@@ -8,7 +8,7 @@ enum AppBrand {
     static let githubURL = URL(string: "https://github.com/AdityaY06/OpticCue")!
 
     static var version: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.4.1"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.4.2"
     }
 }
 
@@ -105,10 +105,25 @@ final class AppCoordinator: ObservableObject {
     private var errorDismissTask: Task<Void, Never>?
     private var lastCaptureHotkeyAt: ContinuousClock.Instant?
     private var hasStarted = false
+    private var permissionWatchTask: Task<Void, Never>?
+    /// macOS applies a new Screen Recording grant only after OpticCue is reopened.
+    @Published var screenRecordingNeedsRelaunch = false
 
     func start() {
         guard !hasStarted else { return }
         hasStarted = true
+
+        // After an upgrade whose signature changed, macOS keeps permission entries that look on but no longer
+        // match this app. Clear OpticCue's own stale entries before anything asks for permission.
+        PermissionRepair.repairIfSigningChanged(
+            hasScreenRecording: ScreenCaptureService.hasPermission(),
+            hasAccessibility: AccessibilityHelper.isTrusted()
+        )
+        appState.refreshScreenRecordingPermission()
+        appState.refreshAccessibilityPermission()
+        if !appState.hasScreenRecordingPermission || !appState.hasAccessibilityPermission {
+            startPermissionWatcher()
+        }
 
         hotkeyManager.start(
             onCaptureQuestion: { [weak self] in
@@ -415,11 +430,66 @@ final class AppCoordinator: ObservableObject {
     }
 
     func openScreenRecordingSettings() {
-        ScreenCaptureService.openSystemSettings()
+        // Requesting first puts OpticCue in the System Settings list (it may be missing after a reset).
+        if !ScreenCaptureService.requestPermissionIfNeeded() {
+            screenRecordingNeedsRelaunch = true
+            ScreenCaptureService.openSystemSettings()
+        }
+        startPermissionWatcher()
     }
 
     func openAccessibilitySettings() {
-        AccessibilityHelper.openSystemSettings()
+        if !AccessibilityHelper.requestPermissionIfNeeded() {
+            AccessibilityHelper.openSystemSettings()
+        }
+        startPermissionWatcher()
+    }
+
+    /// For when a permission is switched on in System Settings but OpticCue still asks: removes OpticCue's stale
+    /// entries and asks again, so macOS lists the current version.
+    func repairPermissions() {
+        let missing = [
+            appState.hasScreenRecordingPermission ? nil : "ScreenCapture",
+            appState.hasAccessibilityPermission ? nil : "Accessibility",
+        ].compactMap { $0 }
+        PermissionRepair.resetEntries(missing.isEmpty ? PermissionRepair.services : missing)
+        DiagnosticLog.shared.record("Permissions repaired: \(missing.joined(separator: ", "))")
+        appState.statusMessage = "Old permission entries removed — switch OpticCue on again in System Settings"
+        if missing.contains("Accessibility") || missing.isEmpty {
+            _ = AccessibilityHelper.requestPermissionIfNeeded()
+        }
+        if missing.contains("ScreenCapture") || missing.isEmpty {
+            _ = ScreenCaptureService.requestPermissionIfNeeded()
+            screenRecordingNeedsRelaunch = true
+            ScreenCaptureService.openSystemSettings()
+        } else {
+            AccessibilityHelper.openSystemSettings()
+        }
+        startPermissionWatcher()
+    }
+
+    func relaunchApp() {
+        PermissionRepair.relaunch()
+    }
+
+    /// Re-checks permissions every 1.5 s while one is missing, so the app continues as soon as it is granted.
+    func startPermissionWatcher() {
+        guard permissionWatchTask == nil else { return }
+        permissionWatchTask = Task { @MainActor [weak self] in
+            for _ in 0..<400 {
+                try? await Task.sleep(for: .seconds(1.5))
+                guard let self, !Task.isCancelled else { return }
+                let screen = self.appState.refreshScreenRecordingPermission()
+                let accessibility = self.appState.refreshAccessibilityPermission()
+                if screen { self.screenRecordingNeedsRelaunch = false }
+                if screen && accessibility {
+                    self.appState.accessibilityBannerVisible = false
+                    self.appState.statusMessage = "Permissions granted — ready"
+                    break
+                }
+            }
+            self?.permissionWatchTask = nil
+        }
     }
 
     func requestAccessibilityPermission() {

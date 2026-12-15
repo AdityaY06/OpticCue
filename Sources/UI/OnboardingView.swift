@@ -135,6 +135,16 @@ struct OnboardingView: View {
                 Text("After granting Screen Recording, macOS may ask you to reopen OpticCue.")
                     .font(.system(size: 11))
                     .foregroundStyle(.tertiary)
+                if !appState.hasScreenRecordingPermission || !appState.hasAccessibilityPermission {
+                    HStack(spacing: 8) {
+                        Button("Already on but still asked? Fix") { coordinator.repairPermissions() }
+                            .controlSize(.small)
+                        if !appState.hasScreenRecordingPermission {
+                            Button("Reopen OpticCue") { coordinator.relaunchApp() }
+                                .controlSize(.small)
+                        }
+                    }
+                }
             }
         }
     }

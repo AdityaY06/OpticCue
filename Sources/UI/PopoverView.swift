@@ -219,7 +219,10 @@ struct MenuBarContentView: View {
                     hasScreenRecording: appState.hasScreenRecordingPermission,
                     hasAccessibility: appState.hasAccessibilityPermission,
                     onOpenScreenRecording: { coordinator.openScreenRecordingSettings() },
-                    onOpenAccessibility: { coordinator.openAccessibilitySettings() }
+                    onOpenAccessibility: { coordinator.openAccessibilitySettings() },
+                    needsRelaunch: coordinator.screenRecordingNeedsRelaunch,
+                    onRepair: { coordinator.repairPermissions() },
+                    onRelaunch: { coordinator.relaunchApp() }
                 )
                 .transition(.move(edge: .top).combined(with: .opacity))
                 .ocAppear(2)
@@ -551,6 +554,9 @@ struct PermissionSetupCard: View {
     let hasAccessibility: Bool
     let onOpenScreenRecording: () -> Void
     let onOpenAccessibility: () -> Void
+    var needsRelaunch: Bool = false
+    var onRepair: () -> Void = {}
+    var onRelaunch: () -> Void = {}
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -563,6 +569,28 @@ struct PermissionSetupCard: View {
             }
             PermissionStatusPill(title: "Screen Recording", detail: "to read the question", granted: hasScreenRecording, onOpenSettings: onOpenScreenRecording)
             PermissionStatusPill(title: "Accessibility", detail: "to click and type answers", granted: hasAccessibility, onOpenSettings: onOpenAccessibility)
+            Divider().opacity(0.4)
+            Text(needsRelaunch && !hasScreenRecording
+                 ? "Switched it on? Reopen OpticCue so macOS applies Screen Recording."
+                 : "Already switched on in System Settings but still asked? Use Fix — it removes the old entry so you can switch it on again.")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 6) {
+                Button { onRepair() } label: {
+                    Label("Fix Permissions", systemImage: "wrench.and.screwdriver")
+                }
+                .buttonStyle(OCTileButtonStyle(tint: OC.amber))
+                .help("Removes OpticCue's stale permission entries and asks again")
+                if !hasScreenRecording {
+                    Button { onRelaunch() } label: {
+                        Label("Reopen OpticCue", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(OCTileButtonStyle(tint: OC.amber, isProminent: needsRelaunch))
+                    .help("macOS applies Screen Recording only after the app restarts")
+                }
+            }
+            .labelStyle(.titleAndIcon)
         }
         .ocCard(tint: OC.amber, padding: 10)
     }
